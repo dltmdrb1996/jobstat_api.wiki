@@ -15,7 +15,7 @@
 
 * **CQRS:** Command 모델과 Read 모델 분리
 * **Event Sourcing:** Kafka, Outbox Pattern, DLQ
-* **Read Model (통계):** MongoDB, Bucket Pattern (문서 설명 기반, 코드 미포함)
+* **Read Model (통계):** MongoDB, 사전 집계된 문서 구조 (Pre-aggregated Documents)
 * **Read Model (커뮤니티):** Redis (ID 목록 캐시 + 개별 엔티티 캐시), Lua Script
 * **언어/프레임워크:** Kotlin, Spring Boot
 
@@ -24,15 +24,188 @@
 ### 2.1. CQRS (Command Query Responsibility Segregation)
 
 * **Command Model:** 데이터 변경(생성, 수정, 삭제) 요청을 처리합니다. RDBMS(예: PostgreSQL)를 사용하여 데이터의 일관성과 트랜잭션을 보장합니다. (Command 모델 관련 코드는 제공되지 않았습니다.)
-* **Read Model:** 데이터 조회 요청을 처리합니다. 읽기 성능에 최적화된 별도의 데이터 저장소를 사용합니다.
-    * **통계 데이터:** 복잡한 구조와 빠른 조회를 위해 MongoDB를 사용하고 버킷 패턴을 적용하여 쿼리 성능을 최적화했습니다. (문서 설명 기반)
-    * **커뮤니티 데이터:** 게시글, 댓글 등 자주 조회되는 데이터는 Redis를 사용하여 성능을 극대화했습니다. 캐시 효율성을 높이기 위해 ID 목록 캐시(예: 최신 게시글 ID 목록)와 개별 엔티티 캐시(예: 특정 게시글 상세 정보)를 분리하여 조합하는 방식을 사용합니다.
+* **Read Model:** 데이터 조회 요청을 처리합니다. 읽기 성능에 최적화된 별도의 데이터 저장소를 사용합니다. 목적에 따라 MongoDB와 Redis를 사용합니다.
 
-### 2.2. 이벤트 소싱 (Event Sourcing)
+### 2.2. Read Model 설계
+
+#### 2.2.1. 통계 Read Model (MongoDB)
+
+* **목표 및 특징:**
+    * 스크래핑으로 수집된 원본 데이터는 구조가 복잡하고, 서비스에서 요구하는 통계 정보(평균, 분포, 추세 등)를 제공하기 위해 실시간 집계 시 성능 저하가 예상되었습니다.
+    * 통계 정보는 정확성이 매우 중요하며, 다양한 기준으로 집계된 결과를 빠르게 조회해야 합니다.
+    * 이를 해결하기 위해 **MongoDB**를 통계 Read Model의 저장소로 선택했습니다. MongoDB의 유연한 문서 구조는 복잡한 통계 데이터를 표현하기에 적합합니다.
+    * 핵심 전략은 **미리 계산되고 가공된 통계 데이터를 MongoDB 문서 형태로 저장**하는 것입니다. 이는 조회 시점에 복잡한 계산이나 집계를 수행할 필요 없이 저장된 문서를 바로 읽어 성능을 극대화하기 위함입니다. (이는 설계 단계에서 언급된 "버킷 패턴 적용"과 유사한 목표를 가집니다.)
+
+* **데이터 구조 (`*StatsDocument`):**
+    * 각 통계 유형(기술 스택, 직무, 산업 등)별로 별도의 컬렉션(`skill_stats_monthly`, `company_stats_monthly` 등)을 사용합니다.
+    * 각 문서는 특정 엔티티(`entityId`, 예: 스킬 ID)와 특정 기준 시점(`baseDate`, 예: "202501")에 대한 **집계된 통계 정보 스냅샷**을 나타냅니다.
+    * 문서 내에는 기본적인 통계 수치(`stats` 필드: 공고 수, 평균 연봉, 성장률 등) 뿐만 아니라, 다양한 차원(경력, 회사 규모, 산업 등)으로 **미리 집계된 분포 데이터**가 리스트 또는 중첩된 문서 형태로 저장됩니다.
+        * **예시 (`SkillStatsDocument`):**
+            * `stats`: 해당 스킬의 전반적인 통계 (평균 연봉, 공고 수, 성장률 등)
+            * `experienceLevels`: 경력 구간별 공고 수, 평균 연봉 분포
+            * `companySizeDistribution`: 회사 규모별 분포
+            * `industryDistribution`: 산업별 분포
+            * `rankings`: 다양한 기준(급여, 수요 등)에 따른 해당 스킬의 랭킹 정보
+    * 이러한 구조는 조회 시 필요한 대부분의 정보를 단일 문서 읽기 작업으로 가져올 수 있도록 설계되었습니다.
+
+    ```kotlin
+    // file: com/example/jobstat/statistics_read/stats/document/SkillStatsDocument.kt
+    @Document(collection = "skill_stats_monthly")
+    class SkillStatsDocument(
+        // ... (공통 필드: id, entityId, baseDate, period)
+        @Field("name") val name: String, // 스킬 이름
+        @Field("stats") override val stats: SkillStats, // 공통 및 스킬 특화 통계
+        @Field("experience_levels") val experienceLevels: List<SkillExperienceLevel>, // 경력별 분포 (사전 집계)
+        @Field("company_size_distribution") val companySizeDistribution: List<CompanySizeDistribution>, // 규모별 분포 (사전 집계)
+        @Field("industry_distribution") val industryDistribution: List<IndustryDistribution>, // 산업별 분포 (사전 집계)
+        // ... (기타 필드: isSoftSkill, relatedJobCategories 등)
+        @Field("rankings") override val rankings: Map<RankingType, SkillRankingInfo>, // 랭킹 정보
+    ) : BaseStatsDocument(id, baseDate, period, entityId, stats, mapOf()) {
+
+        // --- 중첩된 통계/분포 데이터 클래스 정의 ---
+        data class SkillStats(/* ... */) : CommonStats(/* ... */)
+        data class SkillExperienceLevel(/* ... */) : CommonDistribution(/* ... */)
+        // ... (CompanySizeDistribution, IndustryDistribution 등)
+        data class SkillRankingInfo(/* ... */) : RankingInfo
+        // ...
+    }
+    ```
+
+* **랭킹 데이터:** 주요 랭킹 정보는 통계 문서 내 `rankings` 필드에 포함될 수 있지만, 전체 랭킹 목록 등은 별도의 `*RankingsDocument` 컬렉션 (예: `skill_salary_rankings`)에 페이지 단위로 저장되어 관리됩니다. 이를 통해 특정 랭킹 페이지를 효율적으로 조회할 수 있습니다.
+
+    ```kotlin
+    // file: com/example/jobstat/statistics_read/rankings/document/SkillSalaryRankingsDocument.kt
+    @Document(collection = "skill_salary_rankings")
+    class SkillSalaryRankingsDocument(
+        // ... (공통 필드: id, page, baseDate, period)
+        @Field("metrics") override val metrics: SkillSalaryMetrics, // 해당 랭킹 페이지/타입에 대한 메타 정보
+        @Field("rankings") override val rankings: List<SkillSalaryRankingEntry>, // 실제 랭킹 항목 리스트
+    ) : SimpleRankingDocument<SkillSalaryRankingsDocument.SkillSalaryRankingEntry>(/* ... */) {
+        // ... (중첩된 데이터 클래스 정의)
+    }
+    ```
+
+* **조회 방식:**
+    * 통계 데이터 조회는 `StatsAnalysisService`를 통해 이루어집니다.
+    * 서비스는 `StatsType`을 기반으로 `StatsRepositoryRegistry`에서 적절한 MongoDB Repository (`StatsMongoRepository` 구현체)를 찾아 사용합니다.
+    * **Cache-Aside 패턴 적용:**
+        1.  `StatsBulkCacheManager` (내부적으로 Redis 사용 추정)를 통해 캐시를 먼저 조회합니다. 캐시 키는 `baseDate`, `statsType`, `entityId` 등을 조합하여 생성됩니다.
+        2.  캐시에 데이터가 있으면 즉시 반환합니다.
+        3.  캐시 미스 시, 해당 `StatsMongoRepository`를 통해 MongoDB에서 필요한 통계 문서를 조회합니다.
+        4.  조회된 데이터는 다시 캐시에 저장한 후 반환합니다.
+    * 벌크 조회(`findStatsByEntityIdsAndBaseDate`) 시에는 여러 키에 대해 캐시를 일괄 조회하고, 미스된 ID들에 대해서만 MongoDB 조회를 수행하여 성능을 최적화합니다.
+
+    ```kotlin
+    // file: com/example/jobstat/statistics_read/stats/service/StatsAnalysisServiceImpl.kt
+    @Service
+    class StatsAnalysisServiceImpl(
+        private val statsRepositoryRegistry: StatsRepositoryRegistry, // Repository 관리
+        private val statsBulkCacheManager: StatsBulkCacheManager, // 캐시 관리
+    ) : StatsAnalysisService {
+
+        override fun <T : BaseStatsDocument> findStatsByEntityIdAndBaseDate(
+            statsType: StatsType, baseDate: BaseDate, entityId: Long
+        ): T? {
+            val cacheKey = statsBulkCacheManager.createCacheKey(baseDate, statsType, entityId)
+            // 1. 캐시 조회
+            val cached = statsBulkCacheManager.get<T>(cacheKey)
+            if (cached != null) return cached
+
+            // 2. 캐시 미스 시 DB 조회 (Repository 사용)
+            val repository = statsRepositoryRegistry.getRepository<T>(statsType)
+            val result = repository.findByEntityIdAndBaseDate(entityId, baseDate)
+
+            // 3. 조회 결과 캐싱
+            if (result != null) {
+                statsBulkCacheManager.put(cacheKey, result)
+            }
+            return result
+        }
+
+        override fun <T : BaseStatsDocument> findStatsByEntityIdsAndBaseDate(
+            statsType: StatsType, baseDate: BaseDate, entityIds: List<Long>
+        ): Map<Long, T?> {
+            if (entityIds.isEmpty()) return emptyMap()
+
+            val cacheKeys = entityIds.associateWith { /* ... cache key 생성 ... */ }
+            // 1. 캐시 일괄 조회
+            val cachedResults = statsBulkCacheManager.getAll<T>(cacheKeys.values)
+            val missingEntityIds = entityIds.filter { /* ... 캐시에 없는 ID 필터링 ... */ }
+
+            if (missingEntityIds.isEmpty()) { // 모두 캐시 히트
+                return entityIds.associateWith { cachedResults[cacheKeys[it]] }
+            }
+
+            // 2. 캐시 미스된 ID들 DB 조회 (Repository 사용)
+            val repository = statsRepositoryRegistry.getRepository<T>(statsType)
+            val dbResults = repository.findByBaseDateAndEntityIds(baseDate, missingEntityIds)
+            val dbResultsMap = dbResults.associateBy { it.entityId }
+
+            // 3. DB 조회 결과 캐싱 (일괄 저장)
+            val toCache = dbResults.associate { doc -> cacheKeys[doc.entityId]!! to doc }
+            statsBulkCacheManager.putAll(toCache)
+
+            // 4. 캐시 + DB 결과 병합하여 반환
+            return entityIds.associateWith { entityId ->
+                cachedResults[cacheKeys[entityId]] ?: dbResultsMap[entityId]
+            }
+        }
+        // ... (findLatestStats, findLatestStatsByEntityIds 등 유사 패턴)
+    }
+    ```
+
+* **이점:** 이 설계는 복잡한 통계 쿼리를 Read 시점에 수행하는 대신, 미리 계산된 결과를 저장함으로써 조회 성능을 크게 향상시킵니다. 각 통계 문서는 해당 엔티티와 시점에 대한 거의 모든 정보를 담고 있어, 클라이언트 또는 API 계층에서의 추가적인 데이터 조합 부담을 줄여줍니다.
+
+#### 2.2.2. 커뮤니티 Read Model (Redis)
+
+* **목표 및 특징:** 게시글, 댓글 등 커뮤니티 데이터는 빈번한 조회와 빠른 응답 속도가 중요합니다. 이를 위해 인메모리 데이터 저장소인 **Redis**를 사용합니다.
+* **데이터 구조:**
+    * **ID 목록 캐시 (Sorted Set):** 최신순, 카테고리별, 랭킹별 게시글/댓글 ID 목록을 Sorted Set으로 관리합니다. Score로는 주로 생성 타임스탬프나 랭킹 점수를 사용하여 정렬 및 페이징(Offset, Cursor)을 효율적으로 처리합니다. (`RedisBoardIdListRepository`, `RedisCommentIdListRepository`)
+    * **개별 엔티티 캐시 (String/JSON):** 각 게시글/댓글의 상세 내용은 ID를 키로 하여 JSON 문자열 형태로 저장합니다. (`RedisBoardDetailRepository`, `RedisCommentDetailRepository`)
+    * **카운터 (String/Integer):** 게시글/댓글 수 등 단순 카운터는 별도의 키로 관리합니다. (`RedisBoardCountRepository`, `RedisCommentCountRepository`)
+    * **조회:** 목록 조회 시 ID 목록 캐시에서 ID들을 가져온 후, 해당 ID들을 사용하여 개별 엔티티 캐시에서 상세 정보를 조회하여 조합합니다. (`CommunityReadServiceImpl`의 `WorkspaceDetailsWithCache` 등)
+* **업데이트 방식:**
+    * Kafka로부터 수신된 이벤트를 기반으로 `CommunityEventHandlerVerLua`가 Redis 데이터를 업데이트합니다.
+    * **Redis Lua 스크립트:** 데이터 업데이트의 **원자성**을 보장하고 **네트워크 호출을 최소화**하기 위해 Lua 스크립트를 사용합니다. 예를 들어, 댓글 생성 시 댓글 상세 정보 저장, 게시글 댓글 목록(Sorted Set) 업데이트, 게시글 댓글 수(String) 증가, 게시글 상세 정보(JSON) 내 댓글 수 업데이트 등의 여러 작업을 하나의 스크립트로 처리합니다. (`ReadSideLuaScriptConfig`, `RedisCommunityEventUpdateRepository`)
+    * **Timestamp Check:** Lua 스크립트 내에서 **이벤트 타임스탬프**를 비교하여 최신 이벤트만 반영함으로써 **멱등성**을 확보하고 이벤트 순서 역전 문제를 방지합니다.
+
+    ```lua
+    -- Lua 스크립트 예시 (applyCommentCreationScript 부분 발췌)
+    -- KEYS[5]: commentEventTsKey, KEYS[7]: boardEventTsKey
+    -- ARGV[5]: eventTs
+
+    local commentEventTsKey = KEYS[5]
+    local eventTs = tonumber(ARGV[5])
+    local currentTs = tonumber(redis.call('HGET', commentEventTsKey, 'ts') or '0')
+
+    -- 타임스탬프 비교: 현재 저장된 값보다 이전 이벤트면 Skip (0 반환)
+    if currentTs >= eventTs then return 0 end
+
+    -- ... (댓글 상세 저장, 목록 추가, 카운터 증가 로직) ...
+
+    -- 게시글 상세 정보 업데이트 (댓글 수 변경) - 게시글 타임스탬프도 확인
+    if ARGV[8] ~= '' and ARGV[8] ~= nil then -- updatedBoardJson 존재 시
+        local boardEventTsKey = KEYS[7]
+        local boardCurrentTs = tonumber(redis.call('HGET', boardEventTsKey, 'ts') or '0')
+        if eventTs > boardCurrentTs then -- 댓글 이벤트가 게시글보다 최신일 때만
+            redis.call('SET', KEYS[6], ARGV[8]) -- 게시글 상세 업데이트
+            redis.call('HSET', boardEventTsKey, 'ts', eventTs) -- 게시글 TS 업데이트
+            redis.call('EXPIRE', boardEventTsKey, tonumber(ARGV[7]))
+        end
+    end
+
+    -- 댓글 이벤트 타임스탬프 업데이트 및 TTL 설정
+    redis.call('HSET', commentEventTsKey, 'ts', eventTs)
+    redis.call('EXPIRE', commentEventTsKey, tonumber(ARGV[7]))
+
+    return 1 -- Success
+    ```
+
+### 2.3. 이벤트 소싱 (Event Sourcing with Kafka)
 
 데이터 변경이 발생할 때마다 상태를 직접 수정하는 대신, 변경 사항을 **이벤트**로 정의하고 이를 순차적으로 저장 및 발행합니다. Kafka를 메시지 브로커로 사용하여 Command 모델과 Read 모델 간의 데이터를 동기화합니다.
 
-#### 2.2.1. 이벤트 발행 안정성: Outbox Pattern
+#### 2.3.1. 이벤트 발행 안정성: Outbox Pattern
 
 Command 모델의 트랜잭션 내에서 데이터 변경과 이벤트 발행을 원자적으로 처리하기 위해 Outbox 패턴을 적용했습니다.
 
@@ -41,7 +214,7 @@ Command 모델의 트랜잭션 내에서 데이터 변경과 이벤트 발행을
 3.  **발행 성공 시 Outbox 삭제:** Kafka 발행이 성공하면 해당 `Outbox` 레코드는 테이블에서 삭제됩니다.
 4.  **발행 실패 시 스케줄러 처리:** 즉시 발행에 실패하거나 (예: Kafka 일시적 오류, 타임아웃), 애플리케이션이 중간에 종료된 경우 `Outbox` 레코드는 테이블에 남아있게 됩니다.
 5.  **스케줄러 기반 재처리:** `OutboxMessageRelay`의 스케줄러(`@Scheduled`)가 주기적으로 `Outbox` 테이블을 확인하여 미처리된 이벤트를 찾아 `OutboxProcessor`를 통해 재발행을 시도합니다.
-6.  **최종 실패 시 DLQ 처리:** `OutboxProcessor`는 설정된 최대 횟수(`maxRetryCount`)만큼 재시도 후에도 실패하면, 해당 이벤트를 Dead Letter Queue (DLT)로 전송하고 `Outbox` 레코드를 삭제합니다.
+6.  **최종 실패 시 DLQ 처리:** `OutboxProcessor`는 설정된 최대 횟수(`maxRetryCount`)만큼 재시도 후에도 실패하면, 해당 이벤트를 Dead Letter Queue (DLQ)로 전송하고 `Outbox` 레코드를 삭제합니다.
 
 **관련 코드:**
 
@@ -199,9 +372,9 @@ Command 모델의 트랜잭션 내에서 데이터 변경과 이벤트 발행을
                 outboxRepository.deleteById(outbox.id) // DLT 성공 시 Outbox 삭제
             } else {
                 // DLT 실패 시 Outbox 레코드 유지 및 최종 재시도 횟수 기록 (Dirty Check 활용)
-                if (outbox.retryCount < finalRetryCount) {
-                     outbox.retryCount = finalRetryCount
-                }
+                 if (outbox.retryCount < finalRetryCount) {
+                      outbox.retryCount = finalRetryCount
+                 }
                  log.warn("DLT 전송 실패로 Outbox 레코드 유지 및 retryCount 업데이트: id=${outbox.id}")
             }
         }
@@ -209,7 +382,7 @@ Command 모델의 트랜잭션 내에서 데이터 변경과 이벤트 발행을
     }
     ```
 
-#### 2.2.2. 이벤트 소비 및 처리
+#### 2.3.2. 이벤트 소비 및 처리 (Retry, DLQ)
 
 * **Consumer:** `AbstractEventConsumer`를 상속받아 구현합니다 (`CommunityReadEventConsumer`, `CommunityCommandEventConsumer`). `@KafkaListener`로 특정 토픽을 구독합니다.
 * **Retry & DLQ:** `@RetryableTopic` 애노테이션을 사용하여 메시지 처리 실패 시 자동으로 재시도하고, 최종 실패 시 DLT로 메시지를 보냅니다. Spring Kafka가 재시도 및 DLT 라우팅을 관리합니다.
@@ -305,7 +478,7 @@ Command 모델의 트랜잭션 내에서 데이터 변경과 이벤트 발행을
     }
     ```
 
-#### 2.2.3. Dead Letter Queue (DLQ) 처리
+#### 2.3.3. Dead Letter Queue (DLQ) 처리
 
 * **발행 실패:** Outbox 패턴 처리 중 최대 재시도 횟수를 초과하면 `OutboxProcessor`가 DLT로 메시지를 보냅니다. 이때 실패 원인 등의 정보를 Kafka 메시지 헤더(`CustomDltHeaders`)에 추가합니다.
 * **소비 실패:** `@RetryableTopic`에 의해 최종적으로 실패한 메시지는 Spring Kafka에 의해 DLT로 보내집니다. 이때 Spring Kafka는 실패 관련 정보(예외 메시지, 스택 트레이스 등)를 표준 헤더(`KafkaHeaders`)에 추가합니다.
@@ -393,186 +566,13 @@ Command 모델의 트랜잭션 내에서 데이터 변경과 이벤트 발행을
     }
     ```
 
-### 2.3. Read Model Update (Redis Lua Script)
-
-커뮤니티 기능의 Read Model (Redis) 업데이트 시 데이터 정합성과 성능을 위해 Redis Lua 스크립트를 적극적으로 활용합니다.
-
-* **Atomicity:** 여러 Redis 명령을 하나의 Lua 스크립트로 묶어 원자적으로 실행합니다. 예를 들어, 게시글 생성 이벤트 처리 시 상세 정보 저장, 목록 추가, 카운터 증가 등의 작업을 하나의 스크립트로 처리합니다.
-* **Event Timestamp Check:** Lua 스크립트 내에서 처리하려는 이벤트의 타임스탬프(`eventTs`)와 Redis에 마지막으로 기록된 타임스탬프를 비교합니다. 현재 이벤트가 더 최신일 경우에만 업데이트를 수행하여, 이벤트 순서가 뒤바뀌어 도착하는 문제를 방지하고 멱등성을 확보합니다. (예: `if currentTs >= eventTs then return 0 end -- Skip`)
-* **Performance:** 필요한 데이터를 Redis 내에서 조회하고 업데이트 로직을 수행하므로, 애플리케이션과 Redis 서버 간의 네트워크 왕복 횟수를 최소화하여 성능을 최적화합니다.
-
-**관련 코드:**
-
-* **Lua 스크립트 정의:** `ReadSideLuaScriptConfig`
-    ```kotlin
-    // file: com/example/jobstat/community_read/utils/config/ReadSideLuaScriptConfig.kt
-    @Configuration
-    class ReadSideLuaScriptConfig {
-        // ... (결과 코드 상수)
-
-        @Bean
-        fun applyBoardCreationScript(): RedisScript<Long> {
-            val script = DefaultRedisScript<Long>()
-            script.setScriptText("""
-            -- KEYS[1]: detailKey, KEYS[2]: allListKey, KEYS[3]: categoryListKey,
-            -- KEYS[4]: countKey, KEYS[5]: eventTsKey
-            -- ARGV[1]: boardJson, ARGV[2]: boardIdStr, ARGV[3]: categoryIdStr,
-            -- ARGV[4]: score, ARGV[5]: eventTs, ARGV[6]: allListLimit,
-            -- ARGV[7]: categoryListLimit, ARGV[8]: tsTtlSeconds
-
-            local eventTsKey = KEYS[5]
-            local eventTs = tonumber(ARGV[5])
-            local currentTs = tonumber(redis.call('HGET', eventTsKey, 'ts') or '0')
-
-            -- 현재 저장된 타임스탬프보다 이전 이벤트면 처리 건너<0xEB><0x8E>> (멱등성)
-            if currentTs >= eventTs then return 0 end -- Skip
-
-            redis.call('SET', KEYS[1], ARGV[1]) -- 상세 정보 저장
-            redis.call('ZADD', KEYS[2], ARGV[4], ARGV[2]) -- 전체 목록 추가 (Score: eventTs)
-            redis.call('ZREMRANGEBYRANK', KEYS[2], 0, -(tonumber(ARGV[6]) + 1)) -- 목록 크기 제한
-
-            if KEYS[3] ~= "" and ARGV[3] ~= "" then -- 카테고리 목록 처리
-                redis.call('ZADD', KEYS[3], ARGV[4], ARGV[2])
-                redis.call('ZREMRANGEBYRANK', KEYS[3], 0, -(tonumber(ARGV[7]) + 1))
-            end
-            redis.call('INCR', KEYS[4]) -- 전체 개수 증가
-
-            -- 이벤트 타임스탬프 업데이트 및 TTL 설정
-            redis.call('HSET', eventTsKey, 'ts', eventTs)
-            redis.call('EXPIRE', eventTsKey, tonumber(ARGV[8]))
-
-            return 1 -- Success
-            """.trimIndent())
-            script.resultType = Long::class.java
-            return script
-        }
-
-        // ... (다른 Lua 스크립트 Bean 정의들: applyBoardUpdateScript, applyBoardDeletionScript 등)
-    }
-    ```
-* **Lua 스크립트 실행:** `CommunityEventHandlerVerLua`, `RedisCommunityEventUpdateRepository`
-    ```kotlin
-    // file: com/example/jobstat/community_read/repository/impl/RedisCommunityEventUpdateRepository.kt
-    @Repository
-    class RedisCommunityEventUpdateRepository(/* ... RedisScript 주입 ... */) : CommunityEventUpdateRepository {
-        // ...
-
-        override fun applyBoardCreation(payload: BoardCreatedEventPayload): Boolean {
-            // ... (KEYS, ARGV 준비) ...
-            val keys = listOf(/* ... */)
-            val args = arrayOf(/* ... */)
-            // 준비된 Script, Keys, Args 로 Lua 스크립트 실행
-            return executeScript(applyBoardCreationScript, keys, args, "게시글 생성") == ReadSideLuaScriptConfig.SCRIPT_RESULT_SUCCESS
-        }
-
-        private fun executeScript(script: RedisScript<Long>, keys: List<String>, args: Array<String>, operationDesc: String): Long =
-            try {
-                val result = redisTemplate.execute(script, keys, *args) // 스크립트 실행
-                if (result == null) { /* ... 오류 처리 ... */ }
-                if (result == ReadSideLuaScriptConfig.SCRIPT_RESULT_SKIPPED) { /* ... 로그 ... */ }
-                result
-            } catch (e: Exception) {
-                /* ... 오류 처리 ... */
-            }
-    }
-    ```
-
-### 2.4. Read Model Querying (Cache + Fallback)
-
-Read Model 조회 시 Redis 캐시를 우선적으로 사용하고, 캐시에 데이터가 없거나 부족할 경우 Command 모델 측 API 클라이언트(`BoardClient`, `CommentClient`)를 통해 데이터를 조회(Fallback)하여 캐시를 채우는 **Cache-Aside** 패턴을 사용합니다.
-
-* **ID 목록 조회:** 최신순/카테고리별/랭킹별 게시글 ID 목록 등은 Redis의 Sorted Set에 저장하여 관리합니다. 조회 시 Redis에서 먼저 조회합니다.
-* **상세 정보 조회:** 개별 게시글/댓글 상세 정보는 ID를 키로 하여 JSON 문자열 형태로 Redis에 저장합니다. 조회 시 Redis에서 먼저 조회합니다.
-* **캐시 미스 처리:** Redis에서 ID 목록이나 상세 정보를 찾지 못하면, `BoardClient` 또는 `CommentClient`를 통해 Command 서비스(또는 원본 데이터 소스)에 해당 데이터를 요청합니다.
-* **캐시 채우기:** Fallback을 통해 가져온 데이터는 다시 Redis 캐시에 저장하여 다음 조회 시 캐시 히트율을 높입니다.
-* **데이터 조합:** ID 목록과 상세 정보를 조합하여 최종 응답 데이터를 구성합니다.
-
-**관련 코드:**
-
-* **조회 서비스 구현:** `CommunityReadServiceImpl`
-    ```kotlin
-    // file: com/example/jobstat/community_read/service/CommunityReadServiceImpl.kt
-    @Service
-    class CommunityReadServiceImpl(/* ... Repositories, Clients 주입 ... */) : CommunityReadService {
-
-        // 단일 게시글 조회 (캐시 -> DB Fallback)
-        override fun getBoardByIdWithFetch(boardId: Long): BoardReadModel =
-            boardDetailRepository.findBoardDetail(boardId) // 1. 캐시 조회 (Redis)
-                ?: fetchAndCacheBoard(boardId) // 2. 캐시 미스 시 Fallback 함수 호출
-
-        private fun fetchAndCacheBoard(boardId: Long): BoardReadModel {
-            log.debug("게시글 상세 캐시 미스: {}. Command 서버에서 조회합니다.", boardId)
-            // 3. Command 서버 클라이언트 호출
-            val fromDb = boardClient.fetchBoardById(boardId)
-                ?: throw AppException.fromErrorCode(ErrorCode.RESOURCE_NOT_FOUND, "게시글 $boardId 없음")
-            // 4. 조회된 데이터를 캐시에 저장
-            boardDetailRepository.saveBoardDetail(fromDb, System.currentTimeMillis())
-            return fromDb
-        }
-
-        // ID 목록으로 여러 게시글 조회 (캐시 -> DB Fallback)
-        override fun getBoardByIdsWithFetch(boardIds: List<Long>): List<BoardReadModel> =
-            fetchDetailsWithCache( // 공통 로직 사용
-                ids = boardIds,
-                findInCache = boardDetailRepository::findBoardDetails, // 캐시 조회 함수
-                fetchFromSource = boardClient::fetchBoardsByIds, // Fallback 함수 (Command 클라이언트)
-                saveToCache = boardDetailRepository::saveBoardDetails, // 캐시 저장 함수
-                idExtractor = { board -> board.id },
-                entityName = "게시글",
-            )
-
-        // 커서 기반 최신 게시글 목록 조회 (캐시 -> DB Fallback)
-        override fun getLatestBoardsByCursor(lastBoardId: Long?, limit: Long): List<BoardReadModel> =
-            getItemsWithFallbackInternal( // 공통 로직 사용
-                readFromCache = { boardIdListRepository.readAllByTimeByCursor(lastBoardId, limit) }, // 캐시 ID 목록 조회
-                fetchFromDb = { cachedIds -> // Fallback ID 목록 조회
-                    val effectiveLastId = cachedIds.lastOrNull() ?: lastBoardId
-                    // Command 클라이언트 통해 ID 목록 조회
-                    fetchLatestBoardIdsAfter(effectiveLastId, limit.toInt())
-                },
-                fetchDetails = ::getBoardByIdsWithFetch, // ID 목록으로 상세 정보 조회 (위 함수 재사용)
-                limit = limit,
-                logMessage = "최신 게시글 커서 (LastID: $lastBoardId, Limit: $limit)",
-            )
-
-        // 여러 상세 정보 조회 및 캐싱 공통 로직
-        private fun <T : Any> fetchDetailsWithCache(
-            ids: List<Long>, findInCache: (List<Long>) -> Map<Long, T>,
-            fetchFromSource: (List<Long>) -> List<T>?, saveToCache: (List<T>, Long) -> Unit,
-            idExtractor: (T) -> Long, entityName: String
-        ): List<T> {
-            if (ids.isEmpty()) return emptyList()
-
-            val cachedMap = findInCache(ids) // 1. 캐시에서 일괄 조회
-            val foundIds = cachedMap.keys
-            val results = mutableListOf<T>()
-            results.addAll(cachedMap.values)
-
-            val missingIds = ids.filter { !foundIds.contains(it) } // 2. 캐시에 없는 ID 찾기
-            if (missingIds.isNotEmpty()) {
-                // 3. 없는 ID는 원본 소스(Command 서버)에서 조회
-                val fetchedItems = fetchFromSource(missingIds) ?: emptyList()
-                if (fetchedItems.isNotEmpty()) {
-                    // 4. 조회된 데이터를 캐시에 저장
-                    saveToCache(fetchedItems, System.currentTimeMillis())
-                    results.addAll(fetchedItems)
-                }
-            }
-            // 5. 원본 ID 순서대로 결과 조합
-            val resultMap = results.associateBy { idExtractor(it) }
-            return ids.mapNotNull { resultMap[it] }
-        }
-
-        // ... (getItemsWithFallbackInternal, getPageWithFallbackInternal 등 유사한 패턴의 다른 조회 메소드)
-    }
-    ```
-
 ## 3. 결과
 
-* **성능 향상:** CQRS 아키텍처 적용으로 읽기 작업과 쓰기 작업을 분리하여, 읽기 중심의 서비스 환경에서 복잡한 통계 조회 요청에도 **평균 100ms 이내**의 빠른 응답 속도를 달성했습니다.
-* **안정적인 대용량 처리:** Redis 캐시 및 최적화된 데이터 구조(ID 목록 + 개별 엔티티 캐시)를 통해 **10만 건 이상의 게시글·댓글 데이터**를 안정적으로 처리하고 조회 성능을 확보했습니다.
-* **데이터 정합성 및 신뢰성:** Kafka 기반 이벤트 소싱과 Outbox 패턴, 재시도 로직, DLQ 처리를 통해 시스템 전반의 **데이터 정합성**과 **이벤트 전달 신뢰성**을 크게 향상시켰습니다. Read Model 업데이트 시 Lua 스크립트와 타임스탬프 비교를 통해 멱등성을 확보하고 데이터 불일치 가능성을 최소화했습니다.
+* **성능 향상:** CQRS 아키텍처와 각 Read Model에 최적화된 저장소(MongoDB, Redis) 및 데이터 구조(사전 집계된 문서, 캐시)를 통해, 읽기 중심의 서비스 환경에서 복잡한 **통계 조회 요청에 평균 100ms 이내**의 응답 속도를 달성했습니다.
+* **안정적인 대용량 처리:** Redis 캐시 전략으로 **10만 건 이상의 게시글·댓글 데이터**를 안정적으로 처리하며 빠른 조회 성능을 제공합니다. MongoDB의 사전 집계된 문서는 복잡한 통계 데이터 조회 성능을 보장합니다.
+* **데이터 정합성 및 신뢰성:** Kafka 기반 이벤트 소싱, Outbox 패턴, 재시도/DLQ 로직은 시스템 전반의 **데이터 정합성**과 **이벤트 전달 신뢰성**을 보장합니다. 특히 Read Model 업데이트 시 Lua 스크립트와 타임스탬프 검증을 통해 **멱등성**을 확보하고 데이터 불일치 가능성을 최소화했습니다.
 
-## 4. 참고사항
+## 4. 참고 사항
 
-* 본 문서에서 설명된 통계 정보 Read Model (MongoDB) 관련 구체적인 코드는 제공되지 않았습니다. 설명은 초기 요구사항 분석 내용을 기반으로 합니다. 현재 제공된 코드는 주로 커뮤니티 기능의 Read Model (Redis) 및 이벤트 소싱 인프라에 중점을 둡니다.
+* 본 문서는 제공된 코드를 기반으로 작성되었으며, Command 모델의 구체적인 구현 내용은 포함되지 않았습니다.
+* MongoDB 버킷 패턴은 명시적인 코드로 확인되진 않았으나, 통계 문서 구조 자체가 미리 집계/가공된 데이터를 담는 형태로 설계되어 유사한 성능 최적화 효과를 목표로 합니다.
