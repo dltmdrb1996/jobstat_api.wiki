@@ -15,7 +15,7 @@
 
 * **CQRS:** Command 모델과 Read 모델 분리
 * **Event Sourcing:** Kafka, Outbox Pattern, DLQ
-* **Read Model (통계):** MongoDB, 사전 집계된 문서 구조 (Pre-aggregated Documents)
+* **Read Model (통계):** MongoDB, 사전 집계/가공된 문서 구조 (Pre-aggregated Documents)
 * **Read Model (커뮤니티):** Redis (ID 목록 캐시 + 개별 엔티티 캐시), Lua Script
 * **언어/프레임워크:** Kotlin, Spring Boot
 
@@ -31,126 +31,168 @@
 #### 2.2.1. 통계 Read Model (MongoDB)
 
 * **목표 및 특징:**
-    * 스크래핑으로 수집된 원본 데이터는 구조가 복잡하고, 서비스에서 요구하는 통계 정보(평균, 분포, 추세 등)를 제공하기 위해 실시간 집계 시 성능 저하가 예상되었습니다.
+    * 스크래핑으로 수집된 원본 데이터는 구조가 복잡하며, 서비스에서 필요한 다양한 통계 정보(평균, 분포, 추세 등)를 제공하기 위해 실시간 집계 시 성능 저하가 예상되었습니다.
     * 통계 정보는 정확성이 매우 중요하며, 다양한 기준으로 집계된 결과를 빠르게 조회해야 합니다.
     * 이를 해결하기 위해 **MongoDB**를 통계 Read Model의 저장소로 선택했습니다. MongoDB의 유연한 문서 구조는 복잡한 통계 데이터를 표현하기에 적합합니다.
-    * 핵심 전략은 **미리 계산되고 가공된 통계 데이터를 MongoDB 문서 형태로 저장**하는 것입니다. 이는 조회 시점에 복잡한 계산이나 집계를 수행할 필요 없이 저장된 문서를 바로 읽어 성능을 극대화하기 위함입니다. (이는 설계 단계에서 언급된 "버킷 패턴 적용"과 유사한 목표를 가집니다.)
+    * 핵심 전략은 조회 시점에 필요한 형태로 **미리 계산되고 가공된 통계 데이터를 MongoDB 문서 형태로 저장**하는 것입니다. 이는 조회 시점에 복잡한 계산이나 집계를 수행할 필요 없이 저장된 문서를 바로 읽어 성능을 극대화하기 위함입니다. (설계 초기 언급된 "버킷 패턴"은 이러한 사전 집계 및 문서 구조 설계를 통해 조회 성능을 최적화하려는 목표를 반영합니다.)
 
 * **데이터 구조 (`*StatsDocument`):**
     * 각 통계 유형(기술 스택, 직무, 산업 등)별로 별도의 컬렉션(`skill_stats_monthly`, `company_stats_monthly` 등)을 사용합니다.
-    * 각 문서는 특정 엔티티(`entityId`, 예: 스킬 ID)와 특정 기준 시점(`baseDate`, 예: "202501")에 대한 **집계된 통계 정보 스냅샷**을 나타냅니다.
+    * 각 문서는 특정 엔티티(`entityId`, 예: 스킬 ID)와 특정 기준 시점(`baseDate`, 예: "202501")에 대한 **집계된 통계 정보 스냅샷**을 나타냅니다. (`BaseStatsDocument` 상속)
     * 문서 내에는 기본적인 통계 수치(`stats` 필드: 공고 수, 평균 연봉, 성장률 등) 뿐만 아니라, 다양한 차원(경력, 회사 규모, 산업 등)으로 **미리 집계된 분포 데이터**가 리스트 또는 중첩된 문서 형태로 저장됩니다.
-        * **예시 (`SkillStatsDocument`):**
-            * `stats`: 해당 스킬의 전반적인 통계 (평균 연봉, 공고 수, 성장률 등)
-            * `experienceLevels`: 경력 구간별 공고 수, 평균 연봉 분포
-            * `companySizeDistribution`: 회사 규모별 분포
-            * `industryDistribution`: 산업별 분포
-            * `rankings`: 다양한 기준(급여, 수요 등)에 따른 해당 스킬의 랭킹 정보
     * 이러한 구조는 조회 시 필요한 대부분의 정보를 단일 문서 읽기 작업으로 가져올 수 있도록 설계되었습니다.
 
     ```kotlin
     // file: com/example/jobstat/statistics_read/stats/document/SkillStatsDocument.kt
     @Document(collection = "skill_stats_monthly")
     class SkillStatsDocument(
-        // ... (공통 필드: id, entityId, baseDate, period)
+        id: String? = null,
+        @Field("entity_id") // 통계 대상 ID (예: 스킬 ID)
+        override val entityId: Long,
+        baseDate: String, // 기준 날짜 (예: "202501")
+        period: SnapshotPeriod, // 스냅샷 기간 (시작일, 종료일)
         @Field("name") val name: String, // 스킬 이름
-        @Field("stats") override val stats: SkillStats, // 공통 및 스킬 특화 통계
-        @Field("experience_levels") val experienceLevels: List<SkillExperienceLevel>, // 경력별 분포 (사전 집계)
-        @Field("company_size_distribution") val companySizeDistribution: List<CompanySizeDistribution>, // 규모별 분포 (사전 집계)
-        @Field("industry_distribution") val industryDistribution: List<IndustryDistribution>, // 산업별 분포 (사전 집계)
-        // ... (기타 필드: isSoftSkill, relatedJobCategories 등)
-        @Field("rankings") override val rankings: Map<RankingType, SkillRankingInfo>, // 랭킹 정보
+        @Field("stats") override val stats: SkillStats, // 주요 통계 지표
+        @Field("experience_levels") val experienceLevels: List<SkillExperienceLevel>, // 경력 수준별 분포
+        @Field("company_size_distribution") val companySizeDistribution: List<CompanySizeDistribution>, // 회사 규모별 분포
+        @Field("industry_distribution") val industryDistribution: List<IndustryDistribution>, // 산업별 분포
+        @Field("soft_skill") val isSoftSkill: Boolean,
+        @Field("emerging_skill") val isEmergingSkill: Boolean,
+        @Field("related_job_categories") val relatedJobCategories: List<RelatedJobCategory>, // 연관 직무
+        @Field("rankings") override val rankings: Map<RankingType, SkillRankingInfo>, // 관련 랭킹 정보
     ) : BaseStatsDocument(id, baseDate, period, entityId, stats, mapOf()) {
 
-        // --- 중첩된 통계/분포 데이터 클래스 정의 ---
-        data class SkillStats(/* ... */) : CommonStats(/* ... */)
-        data class SkillExperienceLevel(/* ... */) : CommonDistribution(/* ... */)
-        // ... (CompanySizeDistribution, IndustryDistribution 등)
-        data class SkillRankingInfo(/* ... */) : RankingInfo
-        // ...
+        // 주요 통계
+        data class SkillStats(
+            @Field("posting_count") override val postingCount: Int,
+            @Field("active_posting_count") override val activePostingCount: Int,
+            @Field("avg_salary") override val avgSalary: Long,
+            @Field("growth_rate") override val growthRate: Double,
+            // ... (yearOverYearGrowth, monthOverMonthChange, demandTrend)
+            @Field("demand_score") val demandScore: Double, // 수요 점수
+            @Field("company_count") val companyCount: Int, // 관련 회사 수
+        ) : CommonStats(/* ... */)
+
+        // 경력 수준별 분포
+        data class SkillExperienceLevel(
+            @Field("range") val range: String, // 경력 범위 (예: "0-2")
+            @Field("posting_count") val postingCount: Int,
+            @Field("avg_salary") override val avgSalary: Long,
+        ) : CommonDistribution(postingCount, 0.0, avgSalary)
+
+        // 회사 규모별 분포
+        data class CompanySizeDistribution(
+            @Field("company_size") val companySize: String, // 회사 규모 (Enum 등)
+            @Field("count") override val count: Int,
+            @Field("avg_salary") override val avgSalary: Long?,
+        ) : CommonDistribution(count, 0.0, avgSalary)
+
+        // 산업별 분포
+        data class IndustryDistribution(
+            @Field("industry_id") val industryId: Long,
+            @Field("industry_name") val industryName: String,
+            @Field("count") override val count: Int,
+            @Field("avg_salary") override val avgSalary: Long?,
+        ) : CommonDistribution(count, 0.0, avgSalary)
+
+        // 연관 직무 카테고리
+        data class RelatedJobCategory(
+            @Field("job_category_id") val jobCategoryId: Long,
+            @Field("name") val name: String,
+            @Field("posting_count") val postingCount: Int,
+            @Field("importance_score") val importanceScore: Double, // 해당 직무에서의 중요도
+            @Field("growth_rate") val growthRate: Double, // 해당 직무에서의 성장률
+        )
+
+        // 랭킹 정보
+        data class SkillRankingInfo(
+            @Field("current_rank") override val currentRank: Int,
+            @Field("previous_rank") override val previousRank: Int?,
+            @Field("rank_change") override val rankChange: Int?,
+            @Field("percentile") override val percentile: Double?,
+            @Field("ranking_score") override val rankingScore: RankingScore, // 실제 점수 및 타입
+        ) : RankingInfo
+
+        // ... (validate, copy 메소드)
     }
     ```
 
-* **랭킹 데이터:** 주요 랭킹 정보는 통계 문서 내 `rankings` 필드에 포함될 수 있지만, 전체 랭킹 목록 등은 별도의 `*RankingsDocument` 컬렉션 (예: `skill_salary_rankings`)에 페이지 단위로 저장되어 관리됩니다. 이를 통해 특정 랭킹 페이지를 효율적으로 조회할 수 있습니다.
+* **랭킹 데이터:** 주요 랭킹 정보는 통계 문서 내 `rankings` 필드에 포함될 수 있지만, 전체 랭킹 목록 등은 별도의 `*RankingsDocument` 컬렉션 (예: `skill_salary_rankings`)에 페이지 단위로 저장되어 관리됩니다. (`BaseRankingDocument` 상속) 이를 통해 특정 랭킹 페이지를 효율적으로 조회할 수 있습니다.
 
     ```kotlin
     // file: com/example/jobstat/statistics_read/rankings/document/SkillSalaryRankingsDocument.kt
     @Document(collection = "skill_salary_rankings")
     class SkillSalaryRankingsDocument(
-        // ... (공통 필드: id, page, baseDate, period)
-        @Field("metrics") override val metrics: SkillSalaryMetrics, // 해당 랭킹 페이지/타입에 대한 메타 정보
-        @Field("rankings") override val rankings: List<SkillSalaryRankingEntry>, // 실제 랭킹 항목 리스트
+        id: String? = null,
+        page: Int = 1, // 랭킹 페이지 번호
+        baseDate: String,
+        period: SnapshotPeriod,
+        @Field("metrics") override val metrics: SkillSalaryMetrics, // 페이지 메타 정보
+        @Field("rankings") override val rankings: List<SkillSalaryRankingEntry>, // 해당 페이지 랭킹 목록
     ) : SimpleRankingDocument<SkillSalaryRankingsDocument.SkillSalaryRankingEntry>(/* ... */) {
-        // ... (중첩된 데이터 클래스 정의)
+        // ... (SkillSalaryMetrics, SkillSalaryRankingEntry 정의)
     }
     ```
 
 * **조회 방식:**
     * 통계 데이터 조회는 `StatsAnalysisService`를 통해 이루어집니다.
     * 서비스는 `StatsType`을 기반으로 `StatsRepositoryRegistry`에서 적절한 MongoDB Repository (`StatsMongoRepository` 구현체)를 찾아 사용합니다.
-    * **Cache-Aside 패턴 적용:**
-        1.  `StatsBulkCacheManager` (내부적으로 Redis 사용 추정)를 통해 캐시를 먼저 조회합니다. 캐시 키는 `baseDate`, `statsType`, `entityId` 등을 조합하여 생성됩니다.
-        2.  캐시에 데이터가 있으면 즉시 반환합니다.
-        3.  캐시 미스 시, 해당 `StatsMongoRepository`를 통해 MongoDB에서 필요한 통계 문서를 조회합니다.
-        4.  조회된 데이터는 다시 캐시에 저장한 후 반환합니다.
-    * 벌크 조회(`findStatsByEntityIdsAndBaseDate`) 시에는 여러 키에 대해 캐시를 일괄 조회하고, 미스된 ID들에 대해서만 MongoDB 조회를 수행하여 성능을 최적화합니다.
+    * **Cache-Aside 패턴 적용:** 캐시(`StatsBulkCacheManager`)를 먼저 조회하고, 없으면 MongoDB Repository를 통해 조회 후 캐시에 저장합니다.
 
     ```kotlin
     // file: com/example/jobstat/statistics_read/stats/service/StatsAnalysisServiceImpl.kt
     @Service
     class StatsAnalysisServiceImpl(
-        private val statsRepositoryRegistry: StatsRepositoryRegistry, // Repository 관리
-        private val statsBulkCacheManager: StatsBulkCacheManager, // 캐시 관리
+        private val statsRepositoryRegistry: StatsRepositoryRegistry,
+        private val statsBulkCacheManager: StatsBulkCacheManager,
     ) : StatsAnalysisService {
 
-        override fun <T : BaseStatsDocument> findStatsByEntityIdAndBaseDate(
-            statsType: StatsType, baseDate: BaseDate, entityId: Long
-        ): T? {
-            val cacheKey = statsBulkCacheManager.createCacheKey(baseDate, statsType, entityId)
-            // 1. 캐시 조회
-            val cached = statsBulkCacheManager.get<T>(cacheKey)
-            if (cached != null) return cached
-
-            // 2. 캐시 미스 시 DB 조회 (Repository 사용)
-            val repository = statsRepositoryRegistry.getRepository<T>(statsType)
-            val result = repository.findByEntityIdAndBaseDate(entityId, baseDate)
-
-            // 3. 조회 결과 캐싱
-            if (result != null) {
-                statsBulkCacheManager.put(cacheKey, result)
-            }
-            return result
-        }
-
+        // 다중 엔티티, 특정 시점 통계 조회 (캐시 우선, 벌크 처리)
         override fun <T : BaseStatsDocument> findStatsByEntityIdsAndBaseDate(
             statsType: StatsType, baseDate: BaseDate, entityIds: List<Long>
         ): Map<Long, T?> {
             if (entityIds.isEmpty()) return emptyMap()
 
-            val cacheKeys = entityIds.associateWith { /* ... cache key 생성 ... */ }
-            // 1. 캐시 일괄 조회
-            val cachedResults = statsBulkCacheManager.getAll<T>(cacheKeys.values)
-            val missingEntityIds = entityIds.filter { /* ... 캐시에 없는 ID 필터링 ... */ }
-
-            if (missingEntityIds.isEmpty()) { // 모두 캐시 히트
-                return entityIds.associateWith { cachedResults[cacheKeys[it]] }
+            // 1. 대상 entityId들에 대한 캐시 키 목록 생성
+            val cacheKeys = entityIds.associateWith { entityId ->
+                statsBulkCacheManager.createCacheKey(baseDate, statsType, entityId)
             }
 
-            // 2. 캐시 미스된 ID들 DB 조회 (Repository 사용)
-            val repository = statsRepositoryRegistry.getRepository<T>(statsType)
-            val dbResults = repository.findByBaseDateAndEntityIds(baseDate, missingEntityIds)
-            val dbResultsMap = dbResults.associateBy { it.entityId }
+            // 2. Redis 등 캐시 저장소에서 키 목록으로 일괄 조회 시도
+            val cachedResults: Map<String, T?> = statsBulkCacheManager.getAll<T>(cacheKeys.values)
 
-            // 3. DB 조회 결과 캐싱 (일괄 저장)
+            // 3. 캐시에서 찾지 못한(miss) entityId 목록 추출
+            val missingEntityIds = entityIds.filter { entityId ->
+                cacheKeys[entityId] !in cachedResults
+            }
+
+            // 4. 캐시 미스가 없다면, 바로 결과 반환
+            if (missingEntityIds.isEmpty()) {
+                log.debug("Bulk cache hit for all {} entities (type: {}, date: {})", entityIds.size, statsType, baseDate)
+                // 캐시 결과(Map<CacheKey, T>)를 Map<EntityId, T> 형태로 변환
+                return entityIds.associateWith { entityId -> cachedResults[cacheKeys[entityId]] }
+            }
+
+            // 5. 캐시 미스 발생 시, 해당 ID들로 MongoDB에서 조회
+            log.debug("Bulk cache miss for {} entities (type: {}, date: {}). Fetching from DB.", missingEntityIds.size, statsType, baseDate)
+            val repository = statsRepositoryRegistry.getRepository<T>(statsType) // 적절한 Repository 선택
+            val dbResults = repository.findByBaseDateAndEntityIds(baseDate, missingEntityIds) // MongoDB 조회
+            val dbResultsMap = dbResults.associateBy { it.entityId } // EntityId를 키로 하는 Map 생성
+
+            // 6. DB에서 조회한 결과를 캐시에 저장 (다음 요청 시 캐시 히트 위함)
             val toCache = dbResults.associate { doc -> cacheKeys[doc.entityId]!! to doc }
-            statsBulkCacheManager.putAll(toCache)
+            if (toCache.isNotEmpty()) {
+                 log.debug("Caching {} results from DB (type: {}, date: {})", toCache.size, statsType, baseDate)
+                 statsBulkCacheManager.putAll(toCache) // 캐시에 일괄 저장
+            }
 
-            // 4. 캐시 + DB 결과 병합하여 반환
+            // 7. 캐시 결과와 DB 결과를 합쳐서 최종 결과(Map<EntityId, T>) 반환
             return entityIds.associateWith { entityId ->
-                cachedResults[cacheKeys[entityId]] ?: dbResultsMap[entityId]
+                cachedResults[cacheKeys[entityId]] // 캐시에 있으면 캐시 값 사용
+                    ?: dbResultsMap[entityId] // 없으면 DB 조회 값 사용 (DB에도 없으면 null)
             }
         }
-        // ... (findLatestStats, findLatestStatsByEntityIds 등 유사 패턴)
+        // ... (findLatestStats, findStatsByEntityIdAndBaseDate 등 유사 패턴)
     }
     ```
 
@@ -164,41 +206,106 @@
     * **개별 엔티티 캐시 (String/JSON):** 각 게시글/댓글의 상세 내용은 ID를 키로 하여 JSON 문자열 형태로 저장합니다. (`RedisBoardDetailRepository`, `RedisCommentDetailRepository`)
     * **카운터 (String/Integer):** 게시글/댓글 수 등 단순 카운터는 별도의 키로 관리합니다. (`RedisBoardCountRepository`, `RedisCommentCountRepository`)
     * **조회:** 목록 조회 시 ID 목록 캐시에서 ID들을 가져온 후, 해당 ID들을 사용하여 개별 엔티티 캐시에서 상세 정보를 조회하여 조합합니다. (`CommunityReadServiceImpl`의 `WorkspaceDetailsWithCache` 등)
+
 * **업데이트 방식:**
     * Kafka로부터 수신된 이벤트를 기반으로 `CommunityEventHandlerVerLua`가 Redis 데이터를 업데이트합니다.
     * **Redis Lua 스크립트:** 데이터 업데이트의 **원자성**을 보장하고 **네트워크 호출을 최소화**하기 위해 Lua 스크립트를 사용합니다. 예를 들어, 댓글 생성 시 댓글 상세 정보 저장, 게시글 댓글 목록(Sorted Set) 업데이트, 게시글 댓글 수(String) 증가, 게시글 상세 정보(JSON) 내 댓글 수 업데이트 등의 여러 작업을 하나의 스크립트로 처리합니다. (`ReadSideLuaScriptConfig`, `RedisCommunityEventUpdateRepository`)
     * **Timestamp Check:** Lua 스크립트 내에서 **이벤트 타임스탬프**를 비교하여 최신 이벤트만 반영함으로써 **멱등성**을 확보하고 이벤트 순서 역전 문제를 방지합니다.
 
-    ```lua
-    -- Lua 스크립트 예시 (applyCommentCreationScript 부분 발췌)
-    -- KEYS[5]: commentEventTsKey, KEYS[7]: boardEventTsKey
-    -- ARGV[5]: eventTs
+    ```kotlin
+    // file: com/example/jobstat/community_read/repository/impl/RedisCommunityEventUpdateRepository.kt
+    @Repository
+    class RedisCommunityEventUpdateRepository(
+        private val redisTemplate: StringRedisTemplate,
+        private val dataSerializer: DataSerializer, // JSON 직렬화/역직렬화
+        // --- 각 이벤트 처리에 사용할 Lua 스크립트 Bean 주입 ---
+        private val applyBoardCreationScript: RedisScript<Long>,
+        private val applyBoardUpdateScript: RedisScript<Long>,
+        // ... (기타 필요한 스크립트)
+        private val applyCommentCreationScript: RedisScript<Long>,
+        // ...
+        @Value("\${redis.event-ts.ttl-days:1}") private val eventTsTtlDays: Long = 1L,
+    ) : CommunityEventUpdateRepository {
+        // ... (eventTsTtlSeconds 계산, Companion object 키 정의)
 
-    local commentEventTsKey = KEYS[5]
-    local eventTs = tonumber(ARGV[5])
-    local currentTs = tonumber(redis.call('HGET', commentEventTsKey, 'ts') or '0')
+        // 게시글 생성 이벤트 처리 예시
+        override fun applyBoardCreation(payload: BoardCreatedEventPayload): Boolean {
+            val boardIdStr = payload.boardId.toString()
+            val categoryIdStr = payload.categoryId.toString()
+            // Read Model 객체를 JSON으로 직렬화
+            val boardJson = dataSerializer.serialize(payload.toReadModel()) ?: return false
+            val categoryKey = BoardListKeys.getCategoryKey(payload.categoryId)
 
-    -- 타임스탬프 비교: 현재 저장된 값보다 이전 이벤트면 Skip (0 반환)
-    if currentTs >= eventTs then return 0 end
+            // Lua 스크립트에 전달할 KEYS 목록 정의
+            val keys = listOf(
+                BoardDetailKeys.detailKey(payload.boardId), // KEYS[1]: 게시글 상세 정보 Key
+                BoardListKeys.ALL_BOARDS_KEY, // KEYS[2]: 전체 게시글 목록 Key (Sorted Set)
+                categoryKey, // KEYS[3]: 카테고리별 게시글 목록 Key (Sorted Set)
+                BoardCountKeys.BOARD_TOTAL_COUNT_KEY, // KEYS[4]: 전체 게시글 수 Key (String/Integer)
+                boardEventTsKey(payload.boardId), // KEYS[5]: 이벤트 처리 타임스탬프 Key (Hash)
+            )
+            // Lua 스크립트에 전달할 ARGV 목록 정의
+            val args = arrayOf(
+                boardJson, // ARGV[1]: 게시글 상세 정보 JSON
+                boardIdStr, // ARGV[2]: 게시글 ID
+                categoryIdStr, // ARGV[3]: 카테고리 ID
+                payload.eventTs.toDouble().toString(), // ARGV[4]: Score (타임스탬프 사용)
+                payload.eventTs.toString(), // ARGV[5]: 이벤트 타임스탬프
+                BoardListKeys.ALL_BOARD_LIMIT_SIZE.toString(), // ARGV[6]: 전체 목록 최대 크기
+                BoardListKeys.CATEGORY_LIMIT_SIZE.toString(), // ARGV[7]: 카테고리 목록 최대 크기
+                eventTsTtlSeconds, // ARGV[8]: 타임스탬프 키 TTL
+            )
+            // Lua 스크립트 실행 및 결과 확인
+            return executeScript(applyBoardCreationScript, keys, args, "게시글 생성") == ReadSideLuaScriptConfig.SCRIPT_RESULT_SUCCESS
+        }
 
-    -- ... (댓글 상세 저장, 목록 추가, 카운터 증가 로직) ...
+        // 댓글 생성 이벤트 처리 예시
+        override fun applyCommentCreation(
+            payload: CommentCreatedEventPayload, commentJson: String, updatedBoardJson: String?
+        ): Boolean {
+            // ... (KEYS, ARGV 준비 - 댓글 관련 키, 게시글 관련 키 포함)
+             val keys = listOf(
+                 CommentDetailKeys.detailKey(payload.commentId), // KEYS[1]
+                 CommentListKeys.getBoardCommentsKey(payload.boardId), // KEYS[2]
+                 CommentCountKeys.getBoardCommentCountKey(payload.boardId), // KEYS[3]
+                 CommentCountKeys.getTotalCommentCountKey(), // KEYS[4]
+                 commentEventTsKey(payload.commentId), // KEYS[5]
+                 /* 게시글 업데이트용 키 (updatedBoardJson이 있을 경우) */
+                 if (updatedBoardJson != null) BoardDetailKeys.detailKey(payload.boardId) else "", // KEYS[6]
+                 if (updatedBoardJson != null) boardEventTsKey(payload.boardId) else "" // KEYS[7]
+             )
+             val args = arrayOf(
+                 commentJson, // ARGV[1]
+                 payload.commentId.toString(), // ARGV[2]
+                 payload.boardId.toString(), // ARGV[3]
+                 payload.eventTs.toDouble().toString(), // ARGV[4] score
+                 payload.eventTs.toString(), // ARGV[5] eventTs
+                 CommentListKeys.COMMENT_LIMIT_SIZE.toString(), // ARGV[6] commentListLimit
+                 eventTsTtlSeconds, // ARGV[7] tsTtlSeconds
+                 updatedBoardJson ?: "" // ARGV[8] updatedBoardJson (없으면 빈 문자열)
+             )
+            return executeScript(applyCommentCreationScript, keys, args, "댓글 생성") == ReadSideLuaScriptConfig.SCRIPT_RESULT_SUCCESS
+        }
 
-    -- 게시글 상세 정보 업데이트 (댓글 수 변경) - 게시글 타임스탬프도 확인
-    if ARGV[8] ~= '' and ARGV[8] ~= nil then -- updatedBoardJson 존재 시
-        local boardEventTsKey = KEYS[7]
-        local boardCurrentTs = tonumber(redis.call('HGET', boardEventTsKey, 'ts') or '0')
-        if eventTs > boardCurrentTs then -- 댓글 이벤트가 게시글보다 최신일 때만
-            redis.call('SET', KEYS[6], ARGV[8]) -- 게시글 상세 업데이트
-            redis.call('HSET', boardEventTsKey, 'ts', eventTs) -- 게시글 TS 업데이트
-            redis.call('EXPIRE', boardEventTsKey, tonumber(ARGV[7]))
-        end
-    end
+        // Lua 스크립트 실행 공통 함수
+        private fun executeScript(script: RedisScript<Long>, keys: List<String>, args: Array<String>, operationDesc: String): Long =
+            try {
+                val result = redisTemplate.execute(script, keys, *args)
+                if (result == null) {
+                    log.error("Redis Lua 스크립트({}) 실행 결과 null: {}", script.sha1 ?: "N/A", operationDesc)
+                    throw AppException.fromErrorCode(ErrorCode.REDIS_OPERATION_FAILED, "$operationDesc Lua 스크립트 결과 null")
+                }
+                if (result == ReadSideLuaScriptConfig.SCRIPT_RESULT_SKIPPED) {
+                    log.debug("Redis Lua 스크립트({}) 실행 건너뜀(오래된 이벤트): {}", script.sha1 ?: "N/A", operationDesc)
+                }
+                result
+            } catch (e: Exception) {
+                log.error("Redis Lua 스크립트({}) 실행 중 예외 발생: {}", script.sha1 ?: "N/A", operationDesc, e)
+                throw AppException.fromErrorCode(ErrorCode.REDIS_OPERATION_FAILED, "$operationDesc 처리 중 오류 발생")
+            }
 
-    -- 댓글 이벤트 타임스탬프 업데이트 및 TTL 설정
-    redis.call('HSET', commentEventTsKey, 'ts', eventTs)
-    redis.call('EXPIRE', commentEventTsKey, tonumber(ARGV[7]))
-
-    return 1 -- Success
+        // ... (다른 이벤트 처리 메소드들)
+    }
     ```
 
 ### 2.3. 이벤트 소싱 (Event Sourcing with Kafka)
@@ -207,14 +314,16 @@
 
 #### 2.3.1. 이벤트 발행 안정성: Outbox Pattern
 
-Command 모델의 트랜잭션 내에서 데이터 변경과 이벤트 발행을 원자적으로 처리하기 위해 Outbox 패턴을 적용했습니다.
+Command 모델의 트랜잭션 내에서 데이터 변경과 이벤트 발행을 원자적으로 처리하기 위해 Outbox 패턴을 적용했습니다. Outbox 테이블을 사용하여 이벤트 발행 실패 시에도 데이터 유실 없이 안정적으로 재처리 및 전달을 보장합니다.
 
-1.  **이벤트 생성 및 임시 저장:** Command 처리 로직 내에서 `OutboxEventPublisher`를 통해 이벤트를 생성합니다. 생성된 이벤트는 `Outbox` 테이블에 임시 저장됩니다. 이 저장은 주 데이터 변경과 동일한 트랜잭션 내에서 이루어집니다 (`@TransactionalEventListener(phase = TransactionPhase.BEFORE_COMMIT)`).
-2.  **즉시 발행 시도 (비동기):** 주 트랜잭션이 성공적으로 커밋된 후(`@TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT)`), `OutboxMessageRelay`는 저장된 Outbox 이벤트를 즉시 Kafka로 발행하려고 시도합니다 (코루틴 사용).
-3.  **발행 성공 시 Outbox 삭제:** Kafka 발행이 성공하면 해당 `Outbox` 레코드는 테이블에서 삭제됩니다.
-4.  **발행 실패 시 스케줄러 처리:** 즉시 발행에 실패하거나 (예: Kafka 일시적 오류, 타임아웃), 애플리케이션이 중간에 종료된 경우 `Outbox` 레코드는 테이블에 남아있게 됩니다.
-5.  **스케줄러 기반 재처리:** `OutboxMessageRelay`의 스케줄러(`@Scheduled`)가 주기적으로 `Outbox` 테이블을 확인하여 미처리된 이벤트를 찾아 `OutboxProcessor`를 통해 재발행을 시도합니다.
-6.  **최종 실패 시 DLQ 처리:** `OutboxProcessor`는 설정된 최대 횟수(`maxRetryCount`)만큼 재시도 후에도 실패하면, 해당 이벤트를 Dead Letter Queue (DLQ)로 전송하고 `Outbox` 레코드를 삭제합니다.
+**흐름:**
+
+1.  **이벤트 생성 및 임시 저장 (`BEFORE_COMMIT`):** Command 로직에서 `OutboxEventPublisher` 호출 -> 이벤트 객체 생성 및 직렬화 -> `Outbox` 엔티티 생성 -> `ApplicationEventPublisher.publishEvent(outbox)` 호출 -> `OutboxMessageRelay`의 `saveOutboxOnEvent` 리스너가 트랜잭션 커밋 전에 `Outbox` 레코드를 DB에 저장.
+2.  **즉시 발행 시도 (`AFTER_COMMIT`):** 트랜잭션 커밋 성공 후 -> `OutboxMessageRelay`의 `publishEventAsync` 리스너가 코루틴을 통해 `publishEventExecute` 실행 -> Kafka로 메시지 발행 시도.
+3.  **성공 시 삭제:** Kafka 발행 성공 -> `Outbox` 레코드 삭제.
+4.  **실패 또는 지연:** Kafka 발행 실패/타임아웃 또는 애플리케이션 종료 -> `Outbox` 레코드 유지됨.
+5.  **스케줄러 재처리:** `OutboxMessageRelay`의 `@Scheduled` 메소드(`publishPendingEvents`) 실행 -> 미처리 `Outbox` 레코드 조회 -> `OutboxProcessor.processOutboxItem` 호출.
+6.  **최종 실패 및 DLQ:** `OutboxProcessor` 내 재시도 로직(`retryEventExecute`, `processFailedAttempt`) 실행 -> 최대 재시도 횟수(`maxRetryCount`) 도달 시 `attemptDltSendAndUpdateStatus` 실행 -> DLT로 메시지 발행 시도 -> DLT 발행 성공 시 `Outbox` 레코드 삭제, 실패 시 Outbox 레코드 유지 (수동 처리 필요).
 
 **관련 코드:**
 
@@ -223,30 +332,14 @@ Command 모델의 트랜잭션 내에서 데이터 변경과 이벤트 발행을
     // file: com/example/jobstat/core/event/outbox/OutboxEventPublisher.kt
     @Component
     class OutboxEventPublisher(
-        private val applicationEventPublisher: ApplicationEventPublisher, // Spring 이벤트 발행기 사용
+        private val applicationEventPublisher: ApplicationEventPublisher,
         private val dataSerializer: DataSerializer,
         private val eventIdGenerator: SnowflakeGenerator,
     ) {
-        private val log = LoggerFactory.getLogger(this::class.java)
-
         fun publish(type: EventType, payload: EventPayload) {
-            log.info("아웃박스 이벤트 생성: type=$type, payloadType=${payload::class.simpleName}")
-            try {
-                val eventId = eventIdGenerator.nextId()
-                val event = Event.of(eventId = eventId, type = type, payload = payload)
-                           .toJson(dataSerializer) // 이벤트 객체를 JSON으로 직렬화
-
-                // Outbox 엔티티 생성
-                val outbox = Outbox.create(eventType = type, event = event)
-
-                log.info("아웃박스 이벤트 발행 요청: eventId=$eventId, type=$type")
-                // Spring 이벤트 발행 -> OutboxMessageRelay가 수신
-                applicationEventPublisher.publishEvent(outbox)
-                log.info("아웃박스 이벤트 발행 요청 완료: type=$type")
-            } catch (e: Exception) {
-                log.error("아웃박스 이벤트 발행 중 오류: type=$type, error=${e.message}", e)
-                throw e
-            }
+            // ... (이벤트 생성 및 직렬화) ...
+            val outbox = Outbox.create(eventType = type, event = event)
+            applicationEventPublisher.publishEvent(outbox) // Spring Event 발행
         }
     }
     ```
@@ -254,128 +347,198 @@ Command 모델의 트랜잭션 내에서 데이터 변경과 이벤트 발행을
     ```kotlin
     // file: com/example/jobstat/core/event/outbox/OutboxMessageRelay.kt
     @Component
-    class OutboxMessageRelay(/* ... */) : DisposableBean {
-        // ... (코루틴 스코프, 의존성 주입)
+    class OutboxMessageRelay(
+        private val outboxRepository: OutboxRepository,
+        private val outboxKafkaTemplate: KafkaTemplate<String, String>,
+        private val outboxProcessor: OutboxProcessor,
+        // ... (Value 주입: 타임아웃, 재시도 횟수 등)
+    ) : DisposableBean {
+        private val log: Logger by lazy { LoggerFactory.getLogger(this::class.java) }
+        private val coroutineScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
 
-        // 메인 트랜잭션 커밋 *전* Outbox 테이블에 저장
         @TransactionalEventListener(phase = TransactionPhase.BEFORE_COMMIT)
         fun saveOutboxOnEvent(outbox: Outbox) {
-            log.info("아웃박스 저장 시도 (BEFORE_COMMIT 리스너): id=${outbox.id}, type=${outbox.eventType}")
-            outboxRepository.save(outbox)
-            // ... (로그 및 예외 처리)
+             log.info("아웃박스 저장 시도 (BEFORE_COMMIT 리스너): id=${outbox.id}, type=${outbox.eventType}")
+             try {
+                 outboxRepository.save(outbox)
+                 log.info("아웃박스 저장 성공 (BEFORE_COMMIT 리스너): id=${outbox.id}, type=${outbox.eventType}")
+             } catch (e: Exception) {
+                 log.error("아웃박스 저장 실패 (BEFORE_COMMIT 리스너): id=${outbox.id}, type=${outbox.eventType}, error=${e.message}", e)
+                 throw e // 예외 발생 시 메인 트랜잭션 롤백
+             }
         }
 
-        // 메인 트랜잭션 커밋 *후* 즉시 발행 시도 (비동기)
         @TransactionalEventListener(phase = TransactionPhase.AFTER_COMMIT)
         fun publishEventAsync(outbox: Outbox) {
-            log.info("트랜잭션 커밋 확인, 즉시 발행 시도 (비동기): id=${outbox.id}, type=${outbox.eventType}")
-            coroutineScope.launch { // 비동기 실행
-                publishEventExecute(outbox)
-            }
+             log.info("트랜잭션 커밋 확인, 즉시 발행 시도 (비동기): id=${outbox.id}, type=${outbox.eventType}")
+             coroutineScope.launch { // 코루틴으로 비동기 실행
+                 try {
+                     publishEventExecute(outbox)
+                 } catch (e: Exception) {
+                     log.error("비동기 즉시 발행 코루틴 실행 중 오류 발생: outboxId=${outbox.id}, error=${e.message}", e)
+                 }
+             }
         }
 
         private suspend fun publishEventExecute(outbox: Outbox) {
-            // ... (Kafka 발행 로직)
-            try {
-                // KafkaTemplate을 사용하여 비동기 send 후 결과 대기 (타임아웃 설정)
-                withTimeout(kafkaSendTimeoutSeconds.toDuration(DurationUnit.SECONDS)) {
-                    outboxKafkaTemplate.send(outbox.eventType.topic, outbox.id.toString(), outbox.event).await()
-                }
-                // 발행 성공 시 Outbox 레코드 삭제
-                withContext(Dispatchers.IO) {
-                    outboxRepository.deleteById(outbox.id)
-                    // ... (로그)
-                }
-            } catch (e: Exception) {
-                // 타임아웃 또는 기타 발행 오류 시 로그 남기고 종료 (스케줄러가 처리)
-                log.warn("즉시 발행 실패 ... 스케줄러가 재시도합니다.", e)
-            }
+             log.info("즉시 발행 실행 (코루틴): id=${outbox.id}, type=${outbox.eventType}, topic=${outbox.eventType.topic}")
+             try {
+                 log.debug("Kafka 메시지 발행 시도(코루틴): id=${outbox.id}, topic=${outbox.eventType.topic}, payloadSize=${outbox.event.length}")
+                 // Kafka 발행 시도 및 타임아웃 처리
+                 withTimeout(kafkaSendTimeoutSeconds.toDuration(DurationUnit.SECONDS)) {
+                     outboxKafkaTemplate.send(outbox.eventType.topic, outbox.id.toString(), outbox.event).await()
+                 }
+                 log.info("즉시 발행 성공 (코루틴): id=${outbox.id}, type=${outbox.eventType}")
+
+                 // 발행 성공 후 Outbox 레코드 삭제 (별도 IO 컨텍스트)
+                 withContext(Dispatchers.IO) {
+                     try {
+                         outboxRepository.deleteById(outbox.id)
+                         log.info("즉시 발행 성공 후 Outbox 삭제 완료: id=${outbox.id}")
+                     } catch (e: Exception) {
+                         log.error("즉시 발행 성공 후 Outbox 삭제 실패 (컨슈머 멱등성 필요): id=${outbox.id}, error=${e.message}", e)
+                     }
+                 }
+             } catch (e: TimeoutCancellationException) {
+                 log.warn("즉시 발행 실패 (타임아웃): id=${outbox.id}, type=${outbox.eventType}. 스케줄러가 재시도합니다.", e)
+             } catch (e: Exception) {
+                 log.error("즉시 발행 실패 (오류): id=${outbox.id}, type=${outbox.eventType}, error=${e.message}. 스케줄러가 재시도합니다.", e)
+             }
         }
 
-        // 스케줄러: 미처리 Outbox 항목 주기적 처리
-        @Scheduled(/* ... */)
+        @Scheduled(fixedDelayString = "\${...}", initialDelayString = "\${...}")
         fun publishPendingEvents() {
-            val pendingOutboxes = outboxRepository.findByRetryCountLessThanAndCreatedAtLessThanEqual(/* ... */)
-            if (pendingOutboxes.isNotEmpty()) {
-                pendingOutboxes.forEach { outbox ->
-                    try {
-                        // OutboxProcessor에 처리 위임 (재시도 및 DLT 로직 포함)
-                        outboxProcessor.processOutboxItem(outbox)
-                    } catch (itemError: Exception) {
-                        log.error("개별 Outbox 항목 처리 중 트랜잭션 오류 발생 ...", itemError)
+            val cutoffTime = LocalDateTime.now().minusSeconds(schedulerCutoffSeconds)
+            try {
+                // 처리 지연된 + 최대 재시도 미만 Outbox 항목 조회 (배치 크기 제한)
+                val pendingOutboxes = outboxRepository.findByRetryCountLessThanAndCreatedAtLessThanEqual(
+                    maxRetryCount, cutoffTime, Pageable.ofSize(schedulerBatchSize)
+                )
+                if (pendingOutboxes.isNotEmpty()) {
+                    log.info("미처리 Outbox 메시지 발견: count=${pendingOutboxes.size}")
+                    pendingOutboxes.forEach { outbox ->
+                        try {
+                            // OutboxProcessor에 처리 위임 (재시도/DLT 로직 실행)
+                            outboxProcessor.processOutboxItem(outbox)
+                        } catch (itemError: Exception) {
+                            log.error("개별 Outbox 항목 처리 중 트랜잭션 오류 발생 (스케줄러 레벨): id=${outbox.id}", itemError)
+                        }
                     }
+                    log.info("미처리 Outbox 메시지 처리 완료 시도: processedCount=${pendingOutboxes.size}")
                 }
+            } catch (e: Exception) {
+                log.error("미처리 Outbox 메시지 스캔/처리 중 오류 발생: error=${e.message}", e)
             }
         }
-        // ... (destroy 메소드)
+        // ... (destroy)
     }
     ```
 * **Outbox 재시도 및 DLT 처리:** `OutboxProcessor`
     ```kotlin
     // file: com/example/jobstat/core/event/outbox/OutboxProcessor.kt
     @Component
-    class OutboxProcessor(/* ... */) {
-        @Transactional // 각 항목 처리는 개별 트랜잭션으로
-        fun processOutboxItem(outbox: Outbox) {
-            if (outbox.retryCount >= maxRetryCount) return // 이미 최대 재시도 횟수 도달 시 건너<0xEB><0x8E>>
+    class OutboxProcessor(
+        private val outboxRepository: OutboxRepository,
+        private val outboxKafkaTemplate: KafkaTemplate<String, String>,
+        // ... (Value 주입: 타임아웃, 재시도 횟수, DLT 접미사 등)
+    ) {
+        // ... (로그, 상수 정의)
 
+        @Transactional // 각 Outbox 항목 처리는 별도의 트랜잭션
+        fun processOutboxItem(outbox: Outbox) {
+            if (outbox.retryCount >= maxRetryCount) {
+                log.warn("이미 최대 재시도 횟수({}) 도달 ... 건너<0xEB><0x8E>>.", maxRetryCount, outbox.id)
+                return
+            }
             log.info("아웃박스 처리 시작 (스케줄러): id=${outbox.id}, retryCount=${outbox.retryCount}")
-            retryEventExecute(outbox)
+            retryEventExecute(outbox) // 재시도 로직 실행
         }
 
         private fun retryEventExecute(outbox: Outbox) {
             try {
-                // Kafka 재전송 시도
-                outboxKafkaTemplate.send(/* ... */).get(kafkaSendTimeoutSeconds, TimeUnit.SECONDS)
+                log.debug("Kafka 메시지 재전송 시도: id=${outbox.id}, topic=${outbox.eventType.topic}")
+                // Kafka 발행 시도 및 결과 확인
+                val sendResult = outboxKafkaTemplate.send(
+                    outbox.eventType.topic, outbox.id.toString(), outbox.event
+                ).get(kafkaSendTimeoutSeconds, TimeUnit.SECONDS)
+                log.debug("Kafka 재전송 응답 수신: id=${outbox.id}, partition=${sendResult.recordMetadata?.partition()}, offset=${sendResult.recordMetadata?.offset()}")
+
                 // 성공 시 Outbox 레코드 삭제
                 outboxRepository.deleteById(outbox.id)
-                log.info("이벤트 재시도 성공 및 Outbox 삭제: id=${outbox.id}")
+                log.info("이벤트 재시도 성공 및 Outbox 삭제: id=${outbox.id}, retryCount=${outbox.retryCount}")
             } catch (e: Exception) {
-                // 실패 시 처리
-                log.error("이벤트 재시도 실패: id=${outbox.id}, error='${e.message}'", e)
-                processFailedAttempt(outbox, e.message ?: "Unknown Error")
+                // 실패 처리
+                val errorMessage = when (e) {
+                    is TimeoutException -> "Kafka 전송 확인 대기 중 타임아웃 ($kafkaSendTimeoutSeconds 초)"
+                    else -> e.message ?: "알 수 없는 Kafka 전송 오류"
+                }
+                log.error("이벤트 재시도 실패: id=${outbox.id}, retryCount=${outbox.retryCount}, error='$errorMessage'", e)
+                processFailedAttempt(outbox, errorMessage) // 실패 처리 로직 호출
             }
         }
 
         private fun processFailedAttempt(outbox: Outbox, errorMessage: String) {
             val nextRetryCount = outbox.retryCount + 1
-            if (nextRetryCount >= maxRetryCount) {
-                // 최대 재시도 횟수 도달 -> DLT 전송 시도
-                log.warn("최대 재시도 횟수 도달. DLT 전송 시도: id=${outbox.id}")
-                attemptDltSendAndUpdateStatus(outbox, nextRetryCount, errorMessage)
-            } else {
-                // 재시도 횟수 증가 및 저장 (다음 스케줄러 실행 시 재시도)
-                outbox.incrementRetryCount()
-                outboxRepository.save(outbox)
-                log.info("재시도 횟수 증가: id=${outbox.id}, newRetryCount=${outbox.retryCount}")
+            if (nextRetryCount >= maxRetryCount) { // 최대 재시도 횟수 도달 시
+                log.warn("재시도 실패 후 최대 횟수($maxRetryCount) 도달: id=${outbox.id}. DLT 전송 시도.")
+                attemptDltSendAndUpdateStatus(outbox, nextRetryCount, errorMessage) // DLT 전송 시도
+            } else { // 아직 재시도 가능 시
+                try {
+                    outbox.incrementRetryCount() // 재시도 횟수 증가
+                    outboxRepository.save(outbox) // 변경된 횟수 저장 (Dirty Check)
+                    log.info("재시도 횟수 증가 (Dirty Check): id=${outbox.id}, newRetryCount=${outbox.retryCount}")
+                } catch (e: Exception) {
+                    log.error("Outbox 재시도 횟수 업데이트 중 오류: id=${outbox.id}", e)
+                    throw e // 업데이트 실패 시 예외 전파
+                }
             }
         }
 
         private fun attemptDltSendAndUpdateStatus(outbox: Outbox, finalRetryCount: Int, errorMessage: String) {
             var dltSendSuccessful = false
             try {
-                // DLT 토픽 및 헤더 준비 (실패 정보 포함)
-                val dltTopic = outbox.eventType.topic + dltSuffix
-                val headers = listOf<Header>(/* ... CustomDltHeaders 사용 ... */)
-                val producerRecord = ProducerRecord<String, String>(dltTopic, /* ... */, headers)
+                val originalPayload = outbox.event
+                val (eventId, _) = extractEventMetadata(originalPayload, outbox.id.toString(), outbox.eventType.name)
+                val dltTopic = outbox.eventType.topic + dltSuffix // DLT 토픽 이름 생성
 
-                // DLT로 메시지 전송
-                outboxKafkaTemplate.send(producerRecord).get(kafkaSendTimeoutSeconds, TimeUnit.SECONDS)
+                // DLT 메시지에 추가할 커스텀 헤더 생성
+                val headers = listOf<Header>(
+                    RecordHeader(CustomDltHeaders.X_FAILURE_SOURCE, OUTBOX_FAILURE_SOURCE.toByteArray()),
+                    RecordHeader(CustomDltHeaders.X_RETRY_COUNT, finalRetryCount.toString().toByteArray()),
+                    RecordHeader(CustomDltHeaders.X_LAST_ERROR, errorMessage.take(500).toByteArray())
+                )
+
+                val producerRecord = ProducerRecord<String, String>(
+                    dltTopic, null, eventId, originalPayload, headers
+                )
+
+                log.info("Outbox 실패 메시지 DLT 전송 시도: id=${outbox.id}, dltTopic=$dltTopic, eventId=$eventId")
+                // Kafka로 DLT 메시지 전송
+                val sendResult = outboxKafkaTemplate.send(producerRecord).get(kafkaSendTimeoutSeconds, TimeUnit.SECONDS)
+                log.info("Outbox 실패 메시지 DLT 전송 성공: id=${outbox.id}, dltTopic=$dltTopic, offset=${sendResult.recordMetadata?.offset()}")
                 dltSendSuccessful = true
-                log.info("Outbox 실패 메시지 DLT 전송 성공: id=${outbox.id}")
             } catch (e: Exception) {
                 log.error("치명적 오류: Outbox 실패 메시지 DLT 전송 실패! Outbox 레코드 유지. 수동 확인 필요.", e)
+                // DLT 전송 실패 시 Outbox 레코드는 유지됨
             }
 
-            // DLT 전송 결과에 따라 Outbox 처리
-            if (dltSendSuccessful) {
-                outboxRepository.deleteById(outbox.id) // DLT 성공 시 Outbox 삭제
-            } else {
-                // DLT 실패 시 Outbox 레코드 유지 및 최종 재시도 횟수 기록 (Dirty Check 활용)
-                 if (outbox.retryCount < finalRetryCount) {
-                      outbox.retryCount = finalRetryCount
-                 }
-                 log.warn("DLT 전송 실패로 Outbox 레코드 유지 및 retryCount 업데이트: id=${outbox.id}")
+            // DLT 전송 결과에 따라 Outbox 레코드 처리
+            try {
+                if (dltSendSuccessful) {
+                    outboxRepository.deleteById(outbox.id) // DLT 전송 성공 시 Outbox 레코드 삭제
+                    log.info("DLT 전송 성공 후 Outbox 레코드 삭제 완료: id=${outbox.id}")
+                } else {
+                    // DLT 전송 실패 시, Outbox 레코드의 재시도 횟수를 최종 값으로 업데이트 (이미 업데이트되지 않았다면)
+                     if (outbox.retryCount < finalRetryCount) {
+                         outbox.retryCount = finalRetryCount
+                         log.warn("DLT 전송 실패로 Outbox 레코드 유지 및 retryCount 업데이트: id=${outbox.id}")
+                     } else {
+                         log.warn("DLT 전송 실패. Outbox 레코드(ID: ${outbox.id})는 이미 최종 재시도 횟수(${outbox.retryCount}) 상태.")
+                     }
+                }
+            } catch (updateOrDeleteEx: Exception) {
+                log.error("Outbox 레코드 최종 처리(삭제 또는 업데이트) 중 오류 발생: id=${outbox.id}", updateOrDeleteEx)
+                throw updateOrDeleteEx // 트랜잭션 롤백 유도
             }
         }
         // ... (extractEventMetadata)
@@ -384,99 +547,124 @@ Command 모델의 트랜잭션 내에서 데이터 변경과 이벤트 발행을
 
 #### 2.3.2. 이벤트 소비 및 처리 (Retry, DLQ)
 
-* **Consumer:** `AbstractEventConsumer`를 상속받아 구현합니다 (`CommunityReadEventConsumer`, `CommunityCommandEventConsumer`). `@KafkaListener`로 특정 토픽을 구독합니다.
-* **Retry & DLQ:** `@RetryableTopic` 애노테이션을 사용하여 메시지 처리 실패 시 자동으로 재시도하고, 최종 실패 시 DLT로 메시지를 보냅니다. Spring Kafka가 재시도 및 DLT 라우팅을 관리합니다.
-* **Handler:** `EventHandlerRegistry`는 수신된 이벤트 타입에 맞는 핸들러(`EventHandlingUseCase` 구현체)를 찾아 이벤트 처리를 위임합니다.
-* **Idempotency:** Read 모델 업데이트 시 Lua 스크립트 내에서 이벤트 타임스탬프(`eventTs`)를 비교하여 최신 이벤트만 처리하고, 순서가 뒤바뀐(out-of-order) 이벤트나 중복 이벤트를 처리하지 않도록 하여 멱등성을 일부 보장합니다.
+* **컨슈머 추상화 (`AbstractEventConsumer`):** Kafka 메시지 수신, JSON 역직렬화, `EventHandlerRegistry`를 통한 핸들러 위임, 기본 오류 로깅 및 예외 전파 등 공통 로직을 처리합니다. 이를 통해 각 컨슈머 구현체의 중복 코드를 줄이고 일관성을 유지합니다.
 
-**관련 코드:**
+    ```kotlin
+    // file: com/example/jobstat/core/event/consumer/AbstractEventConsumer.kt
+    abstract class AbstractEventConsumer {
+        protected val log by lazy { LoggerFactory.getLogger(this::class.java) }
+        @Autowired protected lateinit var handlerRegistry: EventHandlerRegistry
+        @Autowired protected lateinit var dataSerializer: DataSerializer
 
-* **이벤트 컨슈머:** `CommunityReadEventConsumer`
+        // ... (getSupportedEventTypes)
+
+        protected fun consumeEvent(jsonEvent: String, ack: Acknowledgment) {
+            lateinit var event: Event<*>
+            try {
+                // 1. JSON 문자열 파싱 및 Event 객체 변환
+                try {
+                    event = Event.fromJson(jsonEvent, dataSerializer)
+                    log.debug("[{}] 이벤트 파싱 성공: eventId=${event.eventId}, type=${event.type}", this::class.simpleName)
+                } catch (e: Exception) {
+                    log.error("[${this::class.simpleName}] 이벤트 파싱 중 예외 발생 (기타): rawJson=${jsonEvent.take(500)}, error=${e.message}. 메시지 재시도/DLT 처리 예정.", e)
+                    throw e // 파싱 실패 시 재시도/DLT 위해 예외 전파
+                }
+
+                val eventType = event.type
+                val eventId = event.eventId
+                log.info("[${this::class.simpleName}] 이벤트 수신 및 파싱 완료: eventId=$eventId, type=$eventType, topic=${eventType.topic}")
+
+                // 2. EventHandlerRegistry 를 통해 핸들러에 처리 위임
+                try {
+                    log.info("[${this::class.simpleName}}] 이벤트 처리 시작: eventId=$eventId, type=$eventType, payloadType=${event.payload::class.simpleName}")
+                    handlerRegistry.processEvent(event)
+                    log.info("[${this::class.simpleName}] 이벤트 처리 성공: eventId=$eventId, type=$eventType.")
+                } catch (e: Exception) {
+                     log.error("[${this::class.simpleName}] 이벤트 처리 중 오류 발생 (재시도/DLT 처리 예정): eventId=$eventId, type=$eventType, error=${e.message}")
+                     log.debug("[${this::class.simpleName}] eventId=$eventId 예외 스택 트레이스: ", e)
+                     throw e // 핸들러 내부 예외도 전파
+                }
+
+                // 3. 성공 시 Kafka 메시지 Acknowledge
+                ack.acknowledge()
+                log.info("[${this::class.simpleName}] Kafka 메시지 수동 Acknowledge 완료: eventId=$eventId, type=$eventType")
+
+            } catch (e: Exception) {
+                // 핸들러 처리 중 예외 발생 시 Ack 미수행 (재시도/DLT 처리 위함)
+                log.warn("[${this::class.simpleName}] consumeEvent 처리 중 예외 발생하여 Ack 미수행 (재시도/DLT 처리 예정). Error: {}", e.message)
+                log.error("[${this::class.simpleName}] 최종 예외를 Kafka 리스너 컨테이너로 전파합니다.", e)
+                throw e // 예외 전파 -> @RetryableTopic 이 처리
+            }
+        }
+    }
+    ```
+* **구체적인 컨슈머 구현:** `CommunityReadEventConsumer`, `CommunityCommandEventConsumer` 등은 `AbstractEventConsumer`를 상속받아 `@KafkaListener`와 `@RetryableTopic`을 설정하고, 실제 처리는 부모 클래스의 `consumeEvent`에 위임합니다. `@RetryableTopic`은 처리 중 예외 발생 시 설정된 횟수만큼 재시도하고, 최종 실패 시 자동으로 DLT로 메시지를 보냅니다.
+
     ```kotlin
     // file: com/example/jobstat/community_read/event/CommunityReadEventConsumer.kt
     @Component
-    class CommunityReadEventConsumer : AbstractEventConsumer() {
-        // ... (topic, groupId)
+    class CommunityReadEventConsumer : AbstractEventConsumer() { // 추상 클래스 상속
+        // ... (topic, groupId 설정)
 
-        @RetryableTopic( // Spring Kafka의 재시도 및 DLT 처리 기능 활성화
-            attempts = "\${kafka.consumer.community-read.retry.attempts:3}",
-            backoff = Backoff(/* ... */),
-            dltTopicSuffix = "\${kafka.consumer.common.dlt-suffix:.DLT}",
-            autoCreateTopics = "\${kafka.consumer.common.auto-create-dlt:false}",
+        @RetryableTopic(
+            attempts = "\${kafka.consumer.community-read.retry.attempts:3}", // 재시도 횟수
+            backoff = Backoff(/* ... 지연 시간, 배수 설정 ... */),
+            dltTopicSuffix = "\${kafka.consumer.common.dlt-suffix:.DLT}", // DLT 토픽 접미사
+            autoCreateTopics = "\${kafka.consumer.common.auto-create-dlt:false}", // DLT 토픽 자동 생성 여부
         )
-        @KafkaListener(
-            topics = ["\${kafka.consumer.community-read.topic:community-read}"],
-            groupId = "\${kafka.consumer.community-read.group-id:community-read-group}",
-            containerFactory = "kafkaListenerContainerFactory", // Kafka 설정 Bean 이름
-        )
+        @KafkaListener(/* ... 토픽, 그룹 ID, 컨테이너 팩토리 설정 ... */)
         fun receiveEvent(event: String, ack: Acknowledgment) {
             log.info("[{}] Kafka 메시지 수신 시도 ...", this::class.simpleName)
-            // 추상 클래스의 consumeEvent 호출 -> 파싱 -> 핸들러 위임
-            super.consumeEvent(event, ack)
+            super.consumeEvent(event, ack) // 공통 로직 호출
         }
     }
     ```
-* **이벤트 핸들러 레지스트리:** `EventHandlerRegistry`
+* **핸들러 레지스트리 및 위임:** `EventHandlerRegistry`는 Spring 컨텍스트에서 `EventHandlingUseCase` 구현체들을 찾아 `EventType`별로 관리합니다. 컨슈머로부터 `Event` 객체를 받아 적절한 핸들러(`execute` 메소드)를 호출합니다.
+
     ```kotlin
     // file: com/example/jobstat/core/event/consumer/EventHandlerRegistry.kt
     @Component
-    class EventHandlerRegistry(
-        private val handlers: List<EventHandlingUseCase<*, *, *>>, // Spring이 모든 핸들러 구현체 주입
-    ) : EventHandlerRegistryService {
-        // ... (Map 초기화 등)
+    class EventHandlerRegistry(private val handlers: List<EventHandlingUseCase<*, *, *>>) : EventHandlerRegistryService {
+        private val handlerMap: MutableMap<EventType, MutableList<EventHandlingUseCase<*, *, *>>> = mutableMapOf()
 
-        @PostConstruct // Bean 생성 후 초기화
+        @PostConstruct // Bean 초기화 시 핸들러 등록
         fun init() {
+            log.info("이벤트 핸들러 레지스트리 초기화 시작: 총 ${handlers.size}개 핸들러 검색됨")
             handlers.forEach { handler -> registerHandler(handler) }
-            // ... (로그)
+            logRegisteredHandlers() // 등록된 핸들러 정보 로깅
         }
 
-        private fun registerHandler(handler: EventHandlingUseCase<*, *, *>) {
-            val eventType = handler.eventType
-            handlerMap.computeIfAbsent(eventType) { mutableListOf() }.add(handler)
-            // ... (로그)
-        }
+        private fun registerHandler(handler: EventHandlingUseCase<*, *, *>) { /* ... Map에 등록 ... */ }
+        override fun getHandlersForEventType(eventType: EventType): List<EventHandlingUseCase<*, *, *>> { /* ... Map에서 조회 ... */ }
+        override fun getSupportedEventTypes(): Set<EventType> = handlerMap.keys
 
-        // 이벤트 타입에 맞는 핸들러 목록 반환
-        override fun getHandlersForEventType(eventType: EventType): List<EventHandlingUseCase<*, *, *>> {
-            return handlerMap[eventType] ?: emptyList()
-        }
-
-        // 이벤트 처리 위임
         fun processEvent(event: Event<out EventPayload>) {
-            val targetHandlers = getHandlersForEventType(event.type)
-            if (targetHandlers.isEmpty()) { /* ... 경고 로그 ... */ return }
+            val eventType = event.type
+            val eventId = event.eventId
+            val targetHandlers = getHandlersForEventType(eventType) // 해당 이벤트 타입의 핸들러 목록 조회
 
-            targetHandlers.forEach { handler ->
+            log.info("이벤트 처리 위임 시작: eventId=$eventId, type=$eventType, 등록된 핸들러=${targetHandlers.size}개")
+            if (targetHandlers.isEmpty()) {
+                log.warn("처리 위임 단계에서 이벤트 타입 ${eventType}에 대한 핸들러를 찾을 수 없음: eventId=$eventId")
+                return
+            }
+
+            targetHandlers.forEach { handler -> // 모든 등록된 핸들러 순차 실행
+                val handlerName = handler.javaClass.simpleName
+                log.info("핸들러 실행 시도: eventId=$eventId, type=$eventType, handler=$handlerName")
                 try {
-                    handler.invoke(event) // 핸들러 실행
+                    handler.invoke(event) // 핸들러 실행 (execute 메소드 호출)
+                    log.info("핸들러 실행 성공: eventId=$eventId, handler=$handlerName")
                 } catch (e: Exception) {
-                    // 예외 발생 시 로그 남기고 다시 던짐 -> @RetryableTopic이 처리
-                    log.error("핸들러 실행 실패 ... 예외 전파됨.", e)
-                    throw e
+                    log.error("핸들러 실행 실패: eventId=$eventId, handler=$handlerName. 예외 전파됨.", e)
+                    throw e // 예외 발생 시 다시 던짐 -> AbstractEventConsumer -> @RetryableTopic
                 }
             }
         }
-        // ...
+        // ... (logRegisteredHandlers)
     }
     ```
-* **구체적인 이벤트 핸들러 예시:** `BoardCreatedHandler`
-    ```kotlin
-    // file: com/example/jobstat/community_read/usecase/handler/BoardCreatedHandler.kt
-    @Component
-    class BoardCreatedHandler(
-        @Qualifier("communityEventHandlerVerLua") // Lua 스크립트 사용하는 핸들러 구현체 주입
-        private val communityEventHandler: CommunityEventHandler,
-    ) : EventHandlingUseCase<EventType, BoardCreatedEventPayload, Unit>() {
-        override val eventType: EventType = EventType.BOARD_CREATED // 이 핸들러가 처리할 이벤트 타입
-
-        @Transactional // 필요 시 트랜잭션 적용
-        override fun execute(payload: BoardCreatedEventPayload) {
-            // 실제 처리 로직 위임
-            communityEventHandler.handleBoardCreated(payload)
-        }
-    }
-    ```
+* **멱등성:** Read Model 업데이트 로직(특히 Redis Lua 스크립트 사용 부분)에서 이벤트 타임스탬프 비교 등을 통해 동일 이벤트가 중복 처리되거나 순서가 뒤바뀌어 처리되는 것을 방지합니다.
 
 #### 2.3.3. Dead Letter Queue (DLQ) 처리
 
@@ -492,43 +680,47 @@ Command 모델의 트랜잭션 내에서 데이터 변경과 이벤트 발행을
     @Component
     class DLTConsumer(
         private val deadLetterTopicRepository: DeadLetterTopicRepository,
-        // ...
+        private val objectMapper: ObjectMapper,
     ) {
-        @KafkaListener(
-            topicPattern = ".*\\.DLT", // 모든 .DLT 토픽 구독
-            groupId = "\${dlt.consumer.group-id:dlt-persistence-group}",
-            containerFactory = "kafkaListenerContainerFactory",
-        )
+        // ... (로그, 상수 정의)
+
+        @KafkaListener(topicPattern = ".*\\.DLT", /* ... */)
         fun processDltMessage(record: ConsumerRecord<String, String>, ack: Acknowledgment) {
             val headers = record.headers()
             val originalPayload = record.value()
-            // ... (원본 토픽, 키 등 정보 추출)
+            val kafkaKey = record.key()
+            val originalTopic = getHeaderAsString(headers, KafkaHeaders.ORIGINAL_TOPIC) ?: /* ... */ "unknown"
+
+            log.info("DLT 메시지 수신: originalTopic=$originalTopic, key=$kafkaKey, ...")
 
             try {
-                // 실패 출처 확인 (Outbox 발행 실패 or 소비자 핸들링 실패)
-                val failureSourceHeader = getHeaderAsString(headers, CustomDltHeaders.X_FAILURE_SOURCE)
-                val isOutboxFailure = failureSourceHeader != null
+                val failureSource = getHeaderAsString(headers, CustomDltHeaders.X_FAILURE_SOURCE)
+                val isOutboxFailure = failureSource != null // 커스텀 헤더 존재 여부로 Outbox 실패 판별
 
-                val eventId: String
-                val eventType: String
+                log.info("DLT 메시지 출처: ${if (isOutboxFailure) "Outbox 발행 실패" else "구독/핸들링 실패"} ...")
+
                 val retryCount: Int
                 val lastError: String
+                val eventId: String
+                val eventType: String
+                // 페이로드에서 eventId, eventType 추출 시도 (실패 시 fallback 값 사용)
+                val (parsedEventId, parsedEventType) = extractEventMetadata(originalPayload, kafkaKey ?: DEFAULT_EVENT_ID_PREFIX + System.currentTimeMillis())
 
-                // 이벤트 메타데이터 추출 (페이로드 JSON 파싱 시도)
-                val (parsedEventId, parsedEventType) = extractEventMetadata(originalPayload, /* ... */)
-
-                if (isOutboxFailure) {
-                    // Outbox 발행 실패 정보 추출 (Custom Headers)
+                if (isOutboxFailure) { // Outbox 발행 실패 시
+                    log.info("DLT 메시지 출처: Outbox 발행 실패 ...")
+                    // 커스텀 헤더에서 재시도 횟수, 마지막 오류 정보 추출
                     retryCount = getHeaderAsString(headers, CustomDltHeaders.X_RETRY_COUNT)?.toIntOrNull() ?: -1
                     lastError = getHeaderAsString(headers, CustomDltHeaders.X_LAST_ERROR) ?: "N/A"
                     eventId = parsedEventId
                     eventType = parsedEventType
-                } else {
-                    // 소비자 핸들링 실패 정보 추출 (Spring Kafka Standard Headers)
+                } else { // 구독/핸들링 실패 시
+                    // Spring Kafka 표준 헤더에서 예외 정보 추출
                     val exceptionMessage = getHeaderAsString(headers, KafkaHeaders.EXCEPTION_MESSAGE) ?: "N/A"
-                    // ... (스택 트레이스 등에서 주요 정보 추출) ...
-                    lastError = /* ... 추출된 오류 정보 ... */
-                    retryCount = -1 // 소비자 실패는 재시도 횟수 없음
+                    val stacktraceStr = getHeaderAsString(headers, KafkaHeaders.EXCEPTION_STACKTRACE)
+                    // ... (스택 트레이스에서 관련 정보 추출 로직) ...
+                    lastError = /* ... 추출된 요약 오류 정보 ... */.take(500)
+                    log.info("추출된 오류 정보: $lastError")
+                    retryCount = -1
                     eventId = parsedEventId
                     eventType = parsedEventType
                 }
@@ -536,17 +728,23 @@ Command 모델의 트랜잭션 내에서 데이터 변경과 이벤트 발행을
                 // DeadLetterTopicEvent 엔티티 생성 및 DB 저장
                 val dltEvent = createAndSaveDltEvent(
                     eventId = eventId, eventType = eventType, retryCount = retryCount,
-                    failureSource = failureSourceHeader ?: SUBSCRIBER_FAILURE_SOURCE,
+                    failureSource = failureSource ?: SUBSCRIBER_FAILURE_SOURCE,
                     lastError = lastError, payload = originalPayload
                 )
-                log.info("DLT 메시지를 DB에 성공적으로 저장: dbId=${dltEvent.id}")
-                ack.acknowledge() // 처리 완료 후 Ack
+                log.info("DLT 메시지를 DB에 성공적으로 저장: eventId=$eventId, failureSource=${dltEvent.failureSource}, dbId=${dltEvent.id}")
+                ack.acknowledge() // DB 저장 성공 후 Ack
             } catch (e: Exception) {
-                log.error("치명적 오류: DLT 메시지를 DB에 저장 실패! 수동 조치 필요.", e)
-                // Ack를 하지 않아 메시지가 다시 처리될 수 있도록 함 (Kafka 설정에 따라)
+                log.error("치명적 오류: DLT 메시지를 DB에 저장 실패! 수동 조치 필요. originalTopic=$originalTopic, key=$kafkaKey", e)
+                // Ack 하지 않아 재처리 유도 (단, DB 저장 자체가 실패하면 무한 루프 가능성 있음 -> 모니터링 필요)
             }
         }
-        // ... (extractEventMetadata, createAndSaveDltEvent, getHeaderAsString)
+
+        // 페이로드 JSON 파싱하여 eventId, type 추출 (실패 시 fallback)
+        private fun extractEventMetadata(payload: String, fallbackEventId: String): Pair<String, String> { /* ... */ }
+        // DeadLetterTopicEvent 엔티티 생성 및 저장
+        private fun createAndSaveDltEvent(/* ... */): DeadLetterTopicEvent { /* ... */ }
+        // 헤더 값 추출 유틸리티
+        private fun getHeaderAsString(headers: Headers, headerName: String): String? { /* ... */ }
     }
     ```
 * **DLT 저장 엔티티:** `DeadLetterTopicEvent`
@@ -555,15 +753,13 @@ Command 모델의 트랜잭션 내에서 데이터 변경과 이벤트 발행을
     @Entity
     @Table(name = "dead_letter_topic")
     class DeadLetterTopicEvent private constructor(
-        @Column(nullable = false, length = 255, name = "event_id") val eventId: String,
-        @Column(nullable = false, length = 100, name = "event_type") val eventType: String,
-        @Column(nullable = false, name = "retry_count") val retryCount: Int, // Outbox 발행 실패 시 유효
-        @Column(nullable = false, length = 50, name = "failure_source") val failureSource: String, // 실패 지점 (Publisher/Consumer)
-        @Column(nullable = true, length = 2000, name = "last_error") val lastError: String?, // 마지막 오류 메시지
-        @Lob @Column(nullable = false, columnDefinition = "TEXT", name = "payload") val payload: String, // 원본 메시지 페이로드
-    ) : AuditableEntitySnow() {
-        // ... (팩토리 메소드)
-    }
+        @Column(nullable = false) val eventId: String,
+        @Column(nullable = false) val eventType: String,
+        @Column(nullable = false) val retryCount: Int,
+        @Column(nullable = false) val failureSource: String,
+        @Column(length = 2000) val lastError: String?,
+        @Lob @Column(columnDefinition = "TEXT") val payload: String,
+    ) : AuditableEntitySnow() { /* ... */ }
     ```
 
 ## 3. 결과
