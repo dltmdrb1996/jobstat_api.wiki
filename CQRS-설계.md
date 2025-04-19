@@ -466,86 +466,157 @@ Command 모델의 트랜잭션 내에서 데이터 변경과 이벤트 발행을
 
 #### 2.3.3. Dead Letter Queue (DLQ) 처리
 
-* **발행 실패:** Outbox 패턴 처리 중 최대 재시도 횟수를 초과하면 `OutboxProcessor`가 DLT로 메시지를 보냅니다. 이때 실패 원인 등의 정보를 Kafka 메시지 헤더(`CustomDltHeaders`)에 추가합니다.
-* **소비 실패:** `@RetryableTopic`에 의해 최종적으로 실패한 메시지는 Spring Kafka에 의해 DLT로 보내집니다. 이때 Spring Kafka는 실패 관련 정보(예외 메시지, 스택 트레이스 등)를 표준 헤더(`KafkaHeaders`)에 추가합니다.
-* **DLT Consumer:** `DLTConsumer`는 모든 DLT 토픽(`.*\\.DLT`)을 구독합니다. 수신된 메시지의 헤더를 분석하여 발행 실패인지 소비 실패인지 구분하고, 관련 정보를 추출하여 `DeadLetterTopicEvent` 엔티티로 만들어 RDBMS에 영구 저장합니다. 이를 통해 실패한 메시지를 추후 분석하거나 수동으로 재처리할 수 있습니다.
+이벤트 기반 시스템에서는 다양한 이유로 메시지 처리가 실패할 수 있습니다. 일시적인 오류는 재시도를 통해 해결될 수 있지만, 지속적으로 실패하는 메시지는 시스템 전체의 흐름을 방해하지 않도록 별도로 처리해야 합니다. 이를 위해 Dead Letter Queue (DLQ) 메커니즘을 구현했습니다.
+
+**실패 시나리오 및 DLQ 전송:**
+
+1.  **Outbox 이벤트 발행 실패:**
+    * `OutboxProcessor`가 Outbox 테이블의 이벤트를 Kafka로 발행하려 시도했으나, 설정된 최대 횟수(`maxRetryCount`)만큼 재시도해도 실패한 경우.
+    * 이때 `OutboxProcessor`는 해당 이벤트를 원본 토픽 이름에 `.DLT` 접미사가 붙은 Dead Letter Topic으로 **직접 발행**합니다.
+    * 발행 시, 실패 원인 추적을 위해 **커스텀 Kafka 헤더**(`CustomDltHeaders`: `X-Failure-Source`, `X-Retry-Count`, `X-Last-Error`)에 실패 관련 정보(출처='OUTBOX_PUBLISHER', 재시도 횟수, 마지막 오류 메시지)를 포함시킵니다.
+
+2.  **이벤트 소비/처리 실패:**
+    * Kafka 컨슈머(`CommunityReadEventConsumer`, `CommunityCommandEventConsumer` 등)가 메시지를 정상적으로 수신했지만, 이벤트 핸들러(`EventHandlingUseCase` 구현체)에서 비즈니스 로직 처리 중 예외가 발생하여 최종적으로 처리에 실패한 경우.
+    * `@RetryableTopic` 설정에 따라 Spring Kafka가 자동으로 설정된 횟수만큼 메시지 처리를 재시도합니다.
+    * 재시도 횟수를 모두 소진해도 처리에 실패하면, Spring Kafka는 해당 메시지를 **자동으로 Dead Letter Topic으로 라우팅**합니다.
+    * 이때 Spring Kafka는 실패 관련 정보(예외 클래스명, 메시지, 스택 트레이스 등)를 **표준 Kafka 헤더**(`KafkaHeaders`)에 포함시킵니다.
+
+**DLT 메시지 처리 (`DLTConsumer`):**
+
+* `DLTConsumer`는 `.*\\.DLT` 토픽 패턴을 사용하여 **모든 Dead Letter Topic을 구독**합니다. DLT로 들어오는 모든 실패 메시지는 이 컨슈머를 통해 처리됩니다.
+* 수신된 DLT 메시지의 헤더를 분석하여 실패의 원인이 Outbox 발행 실패인지, 아니면 이벤트 소비/처리 실패인지 **구분**합니다.
+    * `CustomDltHeaders.X_FAILURE_SOURCE` 헤더 존재 여부로 Outbox 발행 실패를 식별합니다.
+* 각 실패 유형에 맞는 헤더(커스텀 헤더 또는 표준 Kafka 헤더)에서 오류 정보, 재시도 횟수(Outbox 실패 시), 원본 이벤트 ID 및 타입 등을 추출합니다.
+* 추출된 정보와 원본 메시지 페이로드를 `DeadLetterTopicEvent` 엔티티에 담아 RDBMS의 `dead_letter_topic` 테이블에 **영구 저장**합니다. (`DeadLetterTopicRepository` 사용)
+* DB 저장에 성공하면 Kafka 메시지를 Acknowledge 하여 DLT에서 해당 메시지를 제거합니다. DB 저장 실패 시 Ack 하지 않아 재처리를 유도합니다 (단, 지속적인 DB 저장 실패는 별도 모니터링 및 조치가 필요).
+
+**DLT 저장 목적:**
+
+* **실패 분석:** 저장된 실패 메시지들을 분석하여 특정 이벤트 타입이나 처리 로직에서 반복적으로 발생하는 문제의 원인을 파악할 수 있습니다.
+* **수동 복구/재처리:** 오류 원인이 해결된 후, 필요한 경우 저장된 DLT 이벤트를 기반으로 수동으로 데이터를 복구하거나 재처리 로직을 수행할 수 있습니다.
+* **모니터링 및 알림:** `dead_letter_topic` 테이블의 데이터 증가 추이를 모니터링하여 시스템 오류 발생 시 조기에 인지하고 대응할 수 있습니다.
 
 **관련 코드:**
 
-* **DLT 컨슈머:** `DLTConsumer`
-    ```kotlin
-    // file: com/example/jobstat/core/event/dlt/DLTConsumer.kt
-    @Component
-    class DLTConsumer(
-        private val deadLetterTopicRepository: DeadLetterTopicRepository,
-        private val objectMapper: ObjectMapper,
-    ) {
-        // ... (로그, 상수 정의)
+**DLT 컨슈머 상세 로직:** `DLTConsumer`
+```kotlin
+// file: com/example/jobstat/core/event/dlt/DLTConsumer.kt
+@Component
+class DLTConsumer(
+    private val deadLetterTopicRepository: DeadLetterTopicRepository,
+    private val objectMapper: ObjectMapper,
+) {
+    private val log = LoggerFactory.getLogger(this::class.java)
 
-        @KafkaListener(topicPattern = ".*\\.DLT", /* ... */)
-        fun processDltMessage(record: ConsumerRecord<String, String>, ack: Acknowledgment) {
-            val headers = record.headers()
-            val originalPayload = record.value()
-            val kafkaKey = record.key()
-            val originalTopic = getHeaderAsString(headers, KafkaHeaders.ORIGINAL_TOPIC) ?: /* ... */ "unknown"
+    companion object {
+        private const val SUBSCRIBER_FAILURE_SOURCE = "KAFKA_CONSUMER" // 소비자 실패 시 기본 소스명
+        private const val UNKNOWN_EVENT_TYPE = "unknown"
+        private const val DEFAULT_EVENT_ID_PREFIX = "unknown-dlt-"
+    }
 
-            log.info("DLT 메시지 수신: originalTopic=$originalTopic, key=$kafkaKey, ...")
+    @KafkaListener(
+        topicPattern = ".*\\.DLT", // 모든 .DLT 토픽 구독
+        groupId = "\${dlt.consumer.group-id:dlt-persistence-group}",
+        containerFactory = "kafkaListenerContainerFactory",
+    )
+    fun processDltMessage(record: ConsumerRecord<String, String>, ack: Acknowledgment) {
+        val headers = record.headers()
+        val originalPayload = record.value()
+        val kafkaKey = record.key()
+        // DLT 메시지 헤더에서 원본 토픽 정보 추출 시도
+        val originalTopic = getHeaderAsString(headers, KafkaHeaders.ORIGINAL_TOPIC)
+            ?: getHeaderAsString(headers, KafkaHeaders.DLT_ORIGINAL_TOPIC) ?: "unknown"
 
-            try {
-                val failureSource = getHeaderAsString(headers, CustomDltHeaders.X_FAILURE_SOURCE)
-                val isOutboxFailure = failureSource != null // 커스텀 헤더 존재 여부로 Outbox 실패 판별
+        log.info("DLT 메시지 수신: originalTopic=$originalTopic, key=<span class="math-inline">kafkaKey, partition\=</span>{record.partition()}, offset=${record.offset()}")
 
-                log.info("DLT 메시지 출처: ${if (isOutboxFailure) "Outbox 발행 실패" else "구독/핸들링 실패"} ...")
+        try {
+            // 실패 출처 확인: OutboxProcessor가 넣은 커스텀 헤더 확인
+            val failureSource = getHeaderAsString(headers, CustomDltHeaders.X_FAILURE_SOURCE)
+            val isOutboxFailure = failureSource != null
 
-                val retryCount: Int
-                val lastError: String
-                val eventId: String
-                val eventType: String
-                // 페이로드에서 eventId, eventType 추출 시도 (실패 시 fallback 값 사용)
-                val (parsedEventId, parsedEventType) = extractEventMetadata(originalPayload, kafkaKey ?: DEFAULT_EVENT_ID_PREFIX + System.currentTimeMillis())
+            log.info(
+                "DLT 메시지 출처: ${if (isOutboxFailure) "Outbox 발행 실패" else "구독/핸들링 실패"} (Header: ${CustomDltHeaders.X_FAILURE_SOURCE}=$failureSource)"
+            )
 
-                if (isOutboxFailure) { // Outbox 발행 실패 시
-                    log.info("DLT 메시지 출처: Outbox 발행 실패 ...")
-                    // 커스텀 헤더에서 재시도 횟수, 마지막 오류 정보 추출
-                    retryCount = getHeaderAsString(headers, CustomDltHeaders.X_RETRY_COUNT)?.toIntOrNull() ?: -1
-                    lastError = getHeaderAsString(headers, CustomDltHeaders.X_LAST_ERROR) ?: "N/A"
-                    eventId = parsedEventId
-                    eventType = parsedEventType
-                } else { // 구독/핸들링 실패 시
-                    // Spring Kafka 표준 헤더에서 예외 정보 추출
-                    val exceptionMessage = getHeaderAsString(headers, KafkaHeaders.EXCEPTION_MESSAGE) ?: "N/A"
-                    val stacktraceStr = getHeaderAsString(headers, KafkaHeaders.EXCEPTION_STACKTRACE)
-                    // ... (스택 트레이스에서 관련 정보 추출 로직) ...
-                    lastError = /* ... 추출된 요약 오류 정보 ... */.take(500)
-                    log.info("추출된 오류 정보: $lastError")
-                    retryCount = -1
-                    eventId = parsedEventId
-                    eventType = parsedEventType
-                }
+            var retryCount: Int = -1 // 기본값 -1
+            var lastError: String = "N/A" // 기본값 N/A
+            // 이벤트 페이로드에서 eventId, eventType 추출 (실패 시 fallback)
+            val (eventId, eventType) = extractEventMetadata(originalPayload, kafkaKey ?: DEFAULT_EVENT_ID_PREFIX + System.currentTimeMillis())
 
-                // DeadLetterTopicEvent 엔티티 생성 및 DB 저장
-                val dltEvent = createAndSaveDltEvent(
-                    eventId = eventId, eventType = eventType, retryCount = retryCount,
-                    failureSource = failureSourceHeader ?: SUBSCRIBER_FAILURE_SOURCE,
-                    lastError = lastError, payload = originalPayload
-                )
-                log.info("DLT 메시지를 DB에 성공적으로 저장: eventId=$eventId, failureSource=${dltEvent.failureSource}, dbId=${dltEvent.id}")
-                ack.acknowledge() // DB 저장 성공 후 Ack
-            } catch (e: Exception) {
-                log.error("치명적 오류: DLT 메시지를 DB에 저장 실패! 수동 조치 필요. originalTopic=$originalTopic, key=$kafkaKey", e)
-                // Ack 하지 않아 재처리 유도 (단, DB 저장 자체가 실패하면 무한 루프 가능성 있음 -> 모니터링 필요)
-            }
-        }
-        // ... (extractEventMetadata, createAndSaveDltEvent, getHeaderAsString)
-    }
-    ```
-* **DLT 저장 엔티티:** `DeadLetterTopicEvent`
-    ```kotlin
-    // file: com/example/jobstat/core/event/dlt/DeadLetterTopicEvent.kt
-    @Entity
-    @Table(name = "dead_letter_topic")
-    class DeadLetterTopicEvent private constructor(/* ... */) : AuditableEntitySnow() { /* ... */ }
-    ```
+            if (isOutboxFailure) {
+                // Outbox 발행 실패: OutboxProcessor가 추가한 커스텀 헤더에서 정보 추출
+                log.info("Outbox 발행 실패 정보 추출 중...")
+                retryCount = getHeaderAsString(headers, CustomDltHeaders.X_RETRY_COUNT)?.toIntOrNull() ?: -1
+                lastError = getHeaderAsString(headers, CustomDltHeaders.X_LAST_ERROR) ?: "N/A"
+            } else {
+                // 구독/핸들링 실패: Spring Kafka가 추가한 표준 헤더에서 정보 추출
+                log.info("구독/핸들링 실패 정보 추출 중...")
+                val exceptionMessage = getHeaderAsString(headers, KafkaHeaders.EXCEPTION_MESSAGE) ?: "N/A"
+                val stacktraceStr = getHeaderAsString(headers, KafkaHeaders.EXCEPTION_STACKTRACE)
+                val rootCauseFqcn = getHeaderAsString(headers, KafkaHeaders.EXCEPTION_CAUSE_FQCN)
+                    ?: getHeaderAsString(headers, KafkaHeaders.EXCEPTION_FQCN)
+
+                // 오류 정보 요약 (예: 메시지, 원인 클래스, 첫 앱 관련 스택 라인)
+                var essentialInfo = "오류: $exceptionMessage"
+                if (rootCauseFqcn != null) essentialInfo += "\n원인: $rootCauseFqcn"
+                if (stacktraceStr != null) {
+                    val appPackagePrefix = "com.example." // 애플리케이션 패키지 기준
+                    val firstAppStackLine = stacktraceStr.lines().find { it.trim().startsWith("at $appPackagePrefix") }
+                    if (firstAppStackLine != null) {
+                        essentialInfo += "\n위치: ${firstAppStackLine.trim()}"
+                    } else { // 앱 스택 못 찾으면 첫 'at' 라인 추정
+                        val firstAtLine = stacktraceStr.lines().find { it.trim().startsWith("at ") }
+                        if (firstAtLine != null) essentialInfo += "\n위치(추정): ${firstAtLine.trim()}"
+                    }
+                }
+                lastError = essentialInfo.take(500) // DB 저장을 위해 길이 제한
+                log.info("추출된 오류 정보: $lastError")
+                // 구독 실패는 Spring Kafka RetryableTopic에서 처리하므로 DLTConsumer 단계에서는 retryCount 없음
+            }
+
+            // DeadLetterTopicEvent 엔티티 생성 및 DB 저장
+            val dltEvent = createAndSaveDltEvent(
+                eventId = eventId,
+                eventType = eventType,
+                retryCount = retryCount,
+                failureSource = failureSource ?: SUBSCRIBER_FAILURE_SOURCE, // Outbox 실패 아니면 Consumer 실패로 간주
+                lastError = lastError,
+                payload = originalPayload,
+            )
+
+            log.info("DLT 메시지를 DB에 성공적으로 저장: originalTopic=$originalTopic, eventId=<span class="math-inline">eventId, failureSource\=</span>{dltEvent.failureSource}, dbId=${dltEvent.id}")
+            ack.acknowledge() // DB 저장 성공 후 Ack
+        } catch (e: Exception) {
+            log.error("치명적 오류: DLT 메시지를 DB에 저장 실패! 수동 조치 필요. originalTopic=$originalTopic, key=<span class="math-inline">kafkaKey, error\=</span>{e.message}", e)
+            // Ack 하지 않아 Kafka 브로커가 메시지를 다시 전달하도록 함 (설정에 따라 동작)
+            // 중요: DB 저장 자체가 계속 실패하면 무한 재처리 루프에 빠질 수 있으므로 모니터링 필수
+        }
+    }
+
+    private fun extractEventMetadata(payload: String, fallbackEventId: String): Pair<String, String> {
+        var eventId = fallbackEventId
+        var eventType = UNKNOWN_EVENT_TYPE
+        try {
+            // 페이로드가 JSON 형태일 것으로 가정하고 파싱 시도
+            val jsonNode = objectMapper.readTree(payload)
+            eventId = jsonNode.path("eventId").asText(fallbackEventId)
+            eventType = jsonNode.path("type").asText(UNKNOWN_EVENT_TYPE)
+            if (eventId.isBlank()) eventId = fallbackEventId
+            if (eventType.isBlank()) eventType = UNKNOWN_EVENT_TYPE
+        } catch (e: Exception) {
+            log.error("DLT 페이로드 JSON에서 eventId/eventType 파싱 실패 (Fallback 사용): ${e.message}")
+        }
+        return Pair(eventId, eventType)
+    }
+
+    private fun createAndSaveDltEvent(/* ... */): DeadLetterTopicEvent {
+         val dltEvent = DeadLetterTopicEvent.create(/* ... */)
+         return deadLetterTopicRepository.save(dltEvent) // Repository를 통해 DB에 저장
+    }
+
+    private fun getHeaderAsString(headers: Headers, headerName: String): String? =
+        headers.lastHeader(headerName)?.value()?.toString(StandardCharsets.UTF_8)
+}
 
 ## 3. 결과
 
