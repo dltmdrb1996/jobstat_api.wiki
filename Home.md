@@ -1,1 +1,1 @@
-Welcome to the jobstat_api wiki!
+[[[CQRS 설계](https://github.com/dltmdrb1996/jobstat_api/wiki/CQRS-%EC%84%A4%EA%B3%84)]]
